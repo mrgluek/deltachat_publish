@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import sys
 import database
 
 def main():
@@ -24,10 +25,13 @@ def main():
 
     if args.email:
         database.set_config("admin_dc_email", args.email.strip().lower())
-        print(f"✅ Admin email set to: {args.email.strip().lower()}")
+        print(f"✅ Admin email set to: {args.email.strip().lower()} (informational: only the key fingerprint authorizes)")
 
     if args.fingerprint:
-        fp = args.fingerprint.strip().upper()
+        fp = database.normalize_fingerprint(args.fingerprint)
+        if not fp:
+            print("❌ That is not a key fingerprint (32 to 64 hex characters). Nothing changed.")
+            sys.exit(1)
         database.set_admin_fingerprint(fp)
         print(f"✅ Admin fingerprint set to: {fp}")
 

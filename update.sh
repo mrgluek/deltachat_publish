@@ -86,7 +86,21 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
         echo "🆕 Deploying $WHAT..."
         git reset --hard "$REMOTE"
     fi
-    docker compose up -d --build
+    docker compose build
+    # Since 1.5.0 the container runs as uid 10001, not root. Once, give it the existing data/ (the
+    # account keys and publish.db were created by root). Nothing is deleted or moved. The running
+    # container is stopped first so it cannot create new root-owned files meanwhile.
+    mkdir -p data
+    if [ -n "$(find data ! -uid 10001 -print -quit 2>/dev/null)" ]; then
+        echo "🔧 One-time: giving data/ to the container user (uid 10001)..."
+        docker compose stop || true
+        docker compose run --rm --no-deps --user root \
+            --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+            --entrypoint sh deltachat_publish \
+            -c 'chown -R 10001:10001 /app/data && chmod -R o-rwx /app/data' \
+            || fail "Could not change the owner of data/ to uid 10001."
+    fi
+    docker compose up -d
     docker image prune -f
     echo "✅ Operation completed: $(git describe --tags --always)."
 else

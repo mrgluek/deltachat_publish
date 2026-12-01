@@ -57,8 +57,12 @@ class TestTransportCommands(unittest.TestCase):
         with database._transport_stats_lock:
             database._transport_stats_buffer.clear()
         database.init_db()
+        bot._reset_state()
+        os.environ.pop("ADMIN_CLAIM_CODE", None)
+        os.environ.pop("ADMIN_DC_FINGERPRINT", None)
 
         self.mock_bot = MagicMock()
+        self.mock_bot.rpc.get_basic_chat_info.return_value = {"chatType": "Single"}
         self.mock_event = MagicMock()
         self.mock_msg = MagicMock()
         self.mock_msg.from_id = 100
@@ -93,41 +97,75 @@ class TestTransportCommands(unittest.TestCase):
 
     # ── /initadmin tests ───────────────────────────────────────────────────
 
+    ADMIN_FP = "AABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDD"
+
     @patch("bot._is_private_chat")
-    def test_initadmin_rejected_in_group_chat(self, mock_is_private):
+    def test_initadmin_in_group_chat_is_ignored(self, mock_is_private):
         mock_is_private.return_value = False
-        self.mock_msg.text = "/initadmin"
+        os.environ["ADMIN_CLAIM_CODE"] = "s3cret-code"
+        self.mock_msg.text = "/initadmin s3cret-code"
 
         bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
 
-        self.mock_bot.rpc.send_msg.assert_called_once()
-        msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
-        self.assertIn("only be used in a private 1:1 chat", msg_text)
+        self.mock_bot.rpc.send_msg.assert_not_called()
+        self.assertIsNone(database.get_admin_fingerprint())
 
-    @patch("bot._is_private_chat")
-    def test_initadmin_success_in_private_chat(self, mock_is_private):
-        mock_is_private.return_value = True
-        self.mock_msg.text = "/initadmin"
+    def test_initadmin_without_claim_code_is_denied(self):
+        for text in ("/initadmin", "/initadmin whatever"):
+            self.mock_msg.text = text
+            bot._reset_state()
+            self.mock_bot.rpc.send_msg.reset_mock()
+            bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
+            msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
+            self.assertIn("Access Denied", msg_text)
+            self.assertNotIn("/initadmin", msg_text)
+            self.assertIsNone(database.get_admin_fingerprint())
+
+    def test_initadmin_with_wrong_code_is_denied(self):
+        os.environ["ADMIN_CLAIM_CODE"] = "s3cret-code"
+        self.mock_msg.text = "/initadmin wrong"
+        bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
+        self.assertIn("Access Denied", self.mock_bot.rpc.send_msg.call_args[0][2].text)
+        self.assertIsNone(database.get_admin_fingerprint())
+
+    def test_initadmin_success_with_claim_code(self):
+        os.environ["ADMIN_CLAIM_CODE"] = "s3cret-code"
+        self.mock_msg.text = "/initadmin s3cret-code"
+        self.mock_msg.id = 77
 
         bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
 
         self.assertEqual(database.get_admin_email(), "admin@gluek.info")
-        self.assertEqual(database.get_admin_fingerprint(), "AABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDD")
-        self.mock_bot.rpc.send_msg.assert_called_once()
-        msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
-        self.assertIn("Ownership successfully claimed", msg_text)
+        self.assertEqual(database.get_admin_fingerprint(), self.ADMIN_FP)
+        self.assertIn("Ownership claimed", self.mock_bot.rpc.send_msg.call_args[0][2].text)
+        # the message with the code is removed
+        self.mock_bot.rpc.delete_messages.assert_called_once_with(self.accid, [77])
 
-    @patch("bot._is_private_chat")
-    def test_initadmin_rejected_if_already_claimed(self, mock_is_private):
-        mock_is_private.return_value = True
-        database.set_config("admin_dc_email", "existing@example.com")
-        self.mock_msg.text = "/initadmin"
+    def test_initadmin_refuses_without_key(self):
+        os.environ["ADMIN_CLAIM_CODE"] = "s3cret-code"
+        self.mock_bot.rpc.get_contact_encryption_info.return_value = "No encryption."
+        self.mock_msg.text = "/initadmin s3cret-code"
+        bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
+        self.assertIn("no encryption key", self.mock_bot.rpc.send_msg.call_args[0][2].text)
+        self.assertIsNone(database.get_admin_fingerprint())
+        self.assertIsNone(database.get_config("admin_dc_email"))
+
+    def test_initadmin_rejected_if_already_claimed(self):
+        os.environ["ADMIN_CLAIM_CODE"] = "s3cret-code"
+        database.set_admin_fingerprint("1234567812345678123456781234567812345678")
+        self.mock_msg.text = "/initadmin s3cret-code"
 
         bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
 
-        self.mock_bot.rpc.send_msg.assert_called_once()
-        msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
-        self.assertIn("Admin is already set", msg_text)
+        # a stranger gets the plain denial, nothing is changed
+        self.assertIn("Access Denied", self.mock_bot.rpc.send_msg.call_args[0][2].text)
+        self.assertEqual(database.get_admin_fingerprint(), "1234567812345678123456781234567812345678")
+
+    def test_initadmin_by_admin_says_already_set(self):
+        database.set_admin_fingerprint(self.ADMIN_FP)
+        self.mock_msg.text = "/initadmin"
+        bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
+        self.assertIn("Admin is already set", self.mock_bot.rpc.send_msg.call_args[0][2].text)
 
     # ── /addtransport tests ────────────────────────────────────────────────
 
@@ -135,14 +173,15 @@ class TestTransportCommands(unittest.TestCase):
     def test_addtransport_requires_admin(self, mock_is_private):
         mock_is_private.return_value = True
         # Admin is someone else
-        database.set_config("admin_dc_email", "other@example.com")
+        database.set_admin_fingerprint("1234567812345678123456781234567812345678")
         self.mock_msg.text = "/addtransport user@example.com pass123"
 
         bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
 
         self.mock_bot.rpc.send_msg.assert_called_once()
         msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
-        self.assertIn("only for the administrator", msg_text)
+        self.assertIn("Access Denied", msg_text)
+        self.mock_bot.rpc.add_or_update_transport.assert_not_called()
 
     @patch("bot._is_private_chat")
     def test_addtransport_rejected_in_group_chat(self, mock_is_private):
@@ -153,9 +192,8 @@ class TestTransportCommands(unittest.TestCase):
 
         bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
 
-        self.mock_bot.rpc.send_msg.assert_called_once()
-        msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
-        self.assertIn("only be used in a private 1:1 chat", msg_text)
+        self.mock_bot.rpc.send_msg.assert_not_called()
+        self.mock_bot.rpc.add_or_update_transport.assert_not_called()
 
     @patch("bot._is_private_chat")
     def test_addtransport_success_in_private_chat(self, mock_is_private):
@@ -163,6 +201,7 @@ class TestTransportCommands(unittest.TestCase):
         database.set_config("admin_dc_email", "admin@gluek.info")
         database.set_admin_fingerprint("AABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDD")
         self.mock_msg.text = "/addtransport backup@example.com pass123"
+        self.mock_msg.id = 55
 
         bot.on_new_message(self.mock_bot, self.accid, self.mock_event)
 
@@ -172,6 +211,8 @@ class TestTransportCommands(unittest.TestCase):
         self.mock_bot.rpc.send_msg.assert_called_once()
         msg_text = self.mock_bot.rpc.send_msg.call_args[0][2].text
         self.assertIn("Backup transport `backup@example.com` added", msg_text)
+        # L8: the message with the password is deleted
+        self.mock_bot.rpc.delete_messages.assert_called_once_with(self.accid, [55])
 
     @patch("bot._is_private_chat")
     def test_addtransport_error_sanitized(self, mock_is_private):

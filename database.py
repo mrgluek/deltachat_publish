@@ -18,7 +18,23 @@ def get_connection():
     return conn
 
 
+# The admin fingerprint is read for every authorization check. The database value is cached for
+# CACHE_TTL seconds (set_config in this process drops it at once; a change made by set_admin.py
+# in another process is picked up within the TTL), so a message costs no database connection.
+CACHE_TTL = 60.0
+_cache_lock = threading.Lock()
+_fp_cache: Dict[str, Any] = {"key": None, "expires": 0.0, "value": None}
+
+
+def clear_cache():
+    with _cache_lock:
+        _fp_cache["key"] = None
+        _fp_cache["expires"] = 0.0
+        _fp_cache["value"] = None
+
+
 def init_db():
+    clear_cache()
     with _lock:
         conn = get_connection()
         try:
@@ -60,6 +76,7 @@ def init_db():
 
 
 def set_config(key: str, value: str):
+    clear_cache()
     with _lock:
         conn = get_connection()
         try:
@@ -98,40 +115,51 @@ def normalize_fingerprint(fp) -> Optional[str]:
     return cleaned if re.fullmatch(r"[0-9A-F]{32,64}", cleaned) else None
 
 
+def _db_admin_fingerprint() -> Optional[str]:
+    now = time.monotonic()
+    with _cache_lock:
+        if _fp_cache["key"] == DB_PATH and now < _fp_cache["expires"]:
+            return _fp_cache["value"]
+    value = get_config("admin_dc_fingerprint")
+    with _cache_lock:
+        _fp_cache.update(key=DB_PATH, expires=now + CACHE_TTL, value=value)
+    return value
+
+
 def get_admin_fingerprint() -> Optional[str]:
-    fp = get_config("admin_dc_fingerprint")
+    """The configured admin key fingerprint (database first, then ADMIN_DC_FINGERPRINT), or None.
+
+    A stored value that is not a fingerprint gives None (nobody is authorized), it does not fall
+    back to the environment."""
+    fp = _db_admin_fingerprint()
     if not fp:
         fp = os.getenv("ADMIN_DC_FINGERPRINT", "")
     return normalize_fingerprint(fp)
 
 
 def set_admin_fingerprint(fp: str):
-    if fp:
-        cleaned = fp.strip().replace(" ", "").replace(":", "").upper()
+    """Stores the admin fingerprint; an empty value clears it. Raises ValueError for anything
+    that is not a fingerprint, so a typo cannot silently switch key checking off."""
+    if fp and fp.strip():
+        cleaned = normalize_fingerprint(fp)
+        if not cleaned:
+            raise ValueError("not a valid key fingerprint (32 to 64 hex characters)")
         set_config("admin_dc_fingerprint", cleaned)
     else:
         set_config("admin_dc_fingerprint", "")
 
 
-def is_authorized_sender(sender_addr: str, fingerprint: Optional[str] = None) -> bool:
-    """
-    Checks if incoming sender address / fingerprint matches configured admin.
+def is_authorized_sender(sender_addr: str = "", fingerprint: Optional[str] = None) -> bool:
+    """True only if the sender's key fingerprint is the configured admin fingerprint.
 
-    When the admin's key fingerprint is known, only the key counts: with several relays the
-    core sends from whichever relay works, so the admin's address changes while the key stays.
-    The address is checked only when no fingerprint is configured.
-    """
-    admin_email = get_admin_email()
+    The address is never used: it is not proof of identity (a classic mail account accepts any
+    From), and with several relays the admin's address changes while the key stays. With no valid
+    admin fingerprint configured nobody is authorized (see /initadmin and set_admin.py).
+    `sender_addr` is kept only for compatibility with older callers."""
     admin_fp = get_admin_fingerprint()
-
-    # If no admin is configured in DB or ENV, no one is authorized until /initadmin or set_admin.py is run.
-    if not admin_email and not admin_fp:
+    if not admin_fp:
         return False
-
-    if admin_fp:
-        return normalize_fingerprint(fingerprint) == admin_fp
-
-    return (sender_addr or "").strip().lower() == admin_email
+    return normalize_fingerprint(fingerprint) == admin_fp
 
 
 def log_published_post(slug: str, title: str, commit_sha: str = ""):

@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -20,6 +21,16 @@ TRANSLIT_MAP = {
 }
 
 
+MAX_SLUG_LENGTH = 80
+
+
+def _yaml_quote(value: str) -> str:
+    """value as a YAML double-quoted scalar."""
+    quoted = json.dumps(value, ensure_ascii=False)
+    # YAML treats these as line breaks, JSON leaves them raw
+    return quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\x85", "\\x85")
+
+
 def slugify(text: str) -> str:
     """
     Transliterates Cyrillic characters and normalizes string to a clean URL slug.
@@ -39,7 +50,7 @@ def slugify(text: str) -> str:
     # Replace invalid chars with hyphen
     cleaned = re.sub(r'[^a-z0-9]+', '-', transliterated)
     # Collapse consecutive hyphens and strip edges
-    slug = re.sub(r'-+', '-', cleaned).strip('-')
+    slug = re.sub(r'-+', '-', cleaned).strip('-')[:MAX_SLUG_LENGTH].strip('-')
 
     if not slug:
         slug = f"post-{datetime.now(timezone.utc).strftime('%Y-%m-%d-%H%M%S')}"
@@ -130,15 +141,16 @@ def build_post_files_payload(
         images_section = "\n\n" + "\n\n".join(markdown_images)
         full_body = (full_body + images_section).strip()
 
-    # Escape quotes in title & description for YAML
-    yaml_title = title.replace('"', '\\"')
-    yaml_desc = description.replace('"', '\\"')
+    # A JSON string is a valid YAML double-quoted scalar: backslashes, quotes and control
+    # characters are escaped correctly.
+    yaml_title = _yaml_quote(title)
+    yaml_desc = _yaml_quote(description)
 
     # Construct Frontmatter
     frontmatter = (
         f"---\n"
-        f'title: "{yaml_title}"\n'
-        f'description: "{yaml_desc}"\n'
+        f"title: {yaml_title}\n"
+        f"description: {yaml_desc}\n"
         f'date: "{post_date}"\n'
         f"---\n\n"
     )
