@@ -17,7 +17,7 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 768m
-    pids_limit: 200
+    pids_limit: 1024
     logging:
       driver: json-file
       options:

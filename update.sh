@@ -90,8 +90,8 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     # Since 1.5.0 the container runs as uid 10001, not root. Once, give it the existing data/ (the
     # account keys and publish.db were created by root). Nothing is deleted or moved. The running
     # container is stopped first so it cannot create new root-owned files meanwhile.
-    mkdir -p data
-    if [ -n "$(find data ! -uid 10001 -print -quit 2>/dev/null)" ]; then
+    mkdir -p data/publishbot
+    if [ -n "$(find data ! -uid 10001 -print -quit 2>/dev/null || true)" ]; then
         echo "🔧 One-time: giving data/ to the container user (uid 10001)..."
         docker compose stop || true
         docker compose run --rm --no-deps --user root \

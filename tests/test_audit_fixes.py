@@ -167,6 +167,28 @@ class TestM1ConfirmAndScope(Base):
         self.commit_mock.assert_not_called()
         self.assertIn("Nothing to publish", sent(b)[-1])
 
+    def test_refused_message_drops_older_draft(self):
+        self.make_admin()
+        b = make_bot()
+        bot.on_new_message(b, 1, event("A\nx"))
+        with patch.dict(os.environ, {"MAX_ATTACHMENT_MB": "0.0001"}):
+            with tempfile.NamedTemporaryFile(delete=False) as f:
+                f.write(b"x" * 500)
+            self.addCleanup(os.unlink, f.name)
+            bot.on_new_message(b, 1, event("B\nx", file=f.name))
+        bot.on_new_message(b, 1, event("/publish"))
+        self.commit_mock.assert_not_called()
+
+    def test_keyless_verdict_is_short_lived(self):
+        self.make_admin()
+        b = make_bot()
+        b.rpc.get_contact_encryption_info.return_value = "No encryption."
+        bot.on_new_message(b, 1, event("hi"))
+        b.rpc.get_contact_encryption_info.return_value = info(ADMIN_FP)
+        with patch.object(bot.time, "monotonic", return_value=bot.time.monotonic() + 6):
+            bot.on_new_message(b, 1, event("T\nb"))
+        self.assertIn("Draft", sent(b)[-1])
+
     def test_new_message_replaces_the_draft_and_it_expires(self):
         self.make_admin()
         b = make_bot()
@@ -257,7 +279,7 @@ class TestM4StorageBound(Base):
                 bot.on_init(b, SimpleNamespace())
         calls = {c[0][1]: c[0][2] for c in b.rpc.set_config.call_args_list}
         self.assertEqual(calls["delete_device_after"], "86400")
-        self.assertEqual(int(calls["download_limit"]), 21 * 1024 * 1024)
+        self.assertEqual(int(calls["download_limit"]), 20 * 1024 * 1024 * 4 // 3 + 1024 * 1024)
 
 
 class TestM5Yaml(unittest.TestCase):
@@ -272,7 +294,7 @@ class TestM5Yaml(unittest.TestCase):
         except ImportError:
             yaml = None
         for title, desc in [("C:\\new\\", "ends with \\"), ('say "hi" \\(x\\)', "a\\[b\\]"), ("tab\there", "é ü 日本"),
-                            ("line\u2028sep", "x\x85y")]:
+                            ("line\u2028sep", "x\x85y"), ("del\x7f c1\x9f", "ok")]:
             head = self.front_matter(title, desc)
             lines = dict(l.split(": ", 1) for l in head.strip().splitlines())
             # a JSON string is what we wrote; it must decode to the exact input

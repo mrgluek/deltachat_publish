@@ -28,7 +28,8 @@ def _yaml_quote(value: str) -> str:
     """value as a YAML double-quoted scalar."""
     quoted = json.dumps(value, ensure_ascii=False)
     # YAML treats these as line breaks, JSON leaves them raw
-    return quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\x85", "\\x85")
+    quoted = re.sub(r"[\x7f-\x9f\ufffe\uffff]", lambda m: "\\u%04x" % ord(m.group()), quoted)
+    return quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def slugify(text: str) -> str:

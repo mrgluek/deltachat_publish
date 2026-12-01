@@ -155,6 +155,11 @@ def _is_admin(bot, accid: int, contact_id: int, contact_addr: str = "") -> bool:
     else:
         fp = _get_contact_fingerprint(bot, accid, contact_id, contact_addr)
         verdict = database.is_authorized_sender("", fp)
+        if not fp:
+            # no key, or the lookup failed: ask again soon instead of locking the admin out for a minute
+            with _state_lock:
+                _remember(_auth_cache, contact_id, (now + 5.0, verdict))
+            return verdict
     with _state_lock:
         _remember(_auth_cache, contact_id, (now + AUTH_CACHE_TTL, verdict))
     return verdict
@@ -332,6 +337,8 @@ def _publish(bot, accid: int, chat_id: int, text: str, file_path: Optional[str])
 
 def _handle_post(bot, accid, chat_id, msg, text) -> None:
     """A plain message from the admin in the private chat: a draft, published after /publish."""
+    with _state_lock:
+        _drafts.pop(chat_id, None)  # a refused message must not leave an older draft to be published
     file_path = msg.file if isinstance(getattr(msg, "file", None), str) and msg.file else None
     if file_path:
         try:
@@ -624,14 +631,14 @@ def on_init(bot, args):
 
     # Bound the core's storage: strangers can send messages and attachments that the core keeps
     # for ever. Delete everything on this device after DELETE_DEVICE_AFTER seconds (default one
-    # day, 0 = keep), and do not auto-download messages larger than the attachment limit.
+    # day, 0 = keep), and do not auto-download messages larger than the attachment limit (plus base64 overhead).
     try:
         delete_after = int(os.environ.get("DELETE_DEVICE_AFTER", "86400"))
     except ValueError:
         delete_after = 86400
     try:
         bot.rpc.set_config(accid, "delete_device_after", str(max(delete_after, 0)))
-        bot.rpc.set_config(accid, "download_limit", str(_max_attachment_bytes() + 1024 * 1024))
+        bot.rpc.set_config(accid, "download_limit", str(_max_attachment_bytes() * 4 // 3 + 1024 * 1024))
     except Exception as e:
         bot.logger.error(f"Could not set the storage limits: {e}")
 

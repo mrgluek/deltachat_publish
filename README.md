@@ -112,7 +112,7 @@ This binds your key fingerprint to the bot (the message with the code is deleted
 
 Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v1.2.2` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` (in `.env` or `.env.local`) pings a healthcheck on start, success and failure. Pushing a `vX.Y.Z` tag publishes the GitHub release with that version's `CHANGELOG.md` section.
 
-Since 1.5.0 the container runs as uid 10001 (not root). On the first update `update.sh` stops the container once and changes the owner of the existing `data/` to that user (nothing is moved or deleted); a manual `docker compose up` needs `sudo chown -R 10001:10001 data` first. Dependencies are pinned in `requirements.txt` and the base image by digest; change them on purpose.
+Since 1.5.0 the container runs as uid 10001 (not root). On the first update `update.sh` stops the container once and changes the owner of the existing `data/` to that user (nothing is moved or deleted); a manual `docker compose up` needs `mkdir -p data/publishbot && sudo chown -R 10001:10001 data` first. Dependencies are pinned in `requirements.txt` and the base image by digest; change them on purpose.
 
 Releasing: merge, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin vX.Y.Z`.
 
