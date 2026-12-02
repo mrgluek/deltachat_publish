@@ -26,6 +26,7 @@ def make_bot():
     b.rpc.get_chat_securejoin_qr_code.return_value = f"https://i.delta.chat/#{SELF_FP}&v=3&i=a&s=b"
     b.rpc.get_contact.return_value = {"address": "bob@example.net", "is_self": False}
     b.rpc.get_contact_encryption_info.return_value = INFO
+    b.rpc.get_basic_chat_info.return_value = {"chatType": "Single"}
     return b
 
 
@@ -36,6 +37,8 @@ def event(text):
 class TestOwnFingerprintCache(unittest.TestCase):
     def setUp(self):
         database.init_db()
+        bot._reset_state()
+        database.set_admin_fingerprint(PEER_FP)  # an admin must be configured for keys to be read
         getattr(dc_fingerprint, "forget_self_fingerprint", lambda: None)()
 
     def test_helper_asks_the_core_once(self):
@@ -60,11 +63,12 @@ class TestOwnFingerprintCache(unittest.TestCase):
         for _ in range(1000):
             bot.on_new_message(b, 1, event("hello"))
         self.assertLessEqual(b.rpc.get_chat_securejoin_qr_code.call_count, 1)
+        self.assertGreaterEqual(b.rpc.get_contact_encryption_info.call_count, 1)  # the path really ran
 
-    def test_1000_command_messages_cost_at_most_one_qr_call(self):
+    def test_1000_admin_command_messages_cost_at_most_one_qr_call(self):
         b = make_bot()
         for _ in range(1000):
-            bot.on_new_message(b, 1, event("/help"))
+            bot.on_new_message(b, 1, event("/status"))
         self.assertLessEqual(b.rpc.get_chat_securejoin_qr_code.call_count, 1)
 
 

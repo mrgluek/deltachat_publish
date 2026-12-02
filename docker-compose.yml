@@ -3,8 +3,23 @@ services:
     build: .
     container_name: deltachat_publish
     restart: unless-stopped
+    # The image runs as uid 10001 (user "bot"). data/ must belong to it; update.sh does
+    # that once (chown) when it finds files owned by someone else.
+    user: "10001:10001"
     volumes:
       - ./data:/app/data
-      - ./data/publishbot:/root/.config/publishbot
+      - ./data/publishbot:/home/bot/.config/publishbot
+    # Every setting comes from here at run time; .env is not part of the image.
     env_file:
       - .env
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    pids_limit: 1024
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

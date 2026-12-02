@@ -1,0 +1,19 @@
+# Secrets and state never go into the image: they come from env_file and the ./data mount
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+.git
+.github
+.gitignore
+tests/
+__pycache__/
+*.pyc
+venv/
+.venv/
+update.sh
+*.md
+!LICENSE

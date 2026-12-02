@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 import asyncio
-import base64
+import hmac
 import logging
 import json
 import os
-import re
-import sys
-import tempfile
 import time
 import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from deltachat2 import events, MsgData
@@ -17,10 +16,10 @@ from deltabot_cli import BotCli
 import database
 import dc_fingerprint
 import transports_view
-from forgejo_client import ForgejoClient
-from post_builder import parse_message_text, build_post_files_payload
+from forgejo_client import ForgejoClient, ForgejoError
+from post_builder import parse_message_text, build_post_files_payload, slugify
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("deltachat_publish")
@@ -54,28 +53,16 @@ def _parse_chat_info_is_private(chat_info) -> bool:
 
 
 def _is_private_chat(bot, accid: int, chat_id: int) -> bool:
-    try:
-        chat_info = bot.rpc.get_basic_chat_info(accid, chat_id)
-        if chat_info:
-            return _parse_chat_info_is_private(chat_info)
-    except Exception as e:
-        logger.debug(f"get_basic_chat_info failed: {e}")
-
-    try:
-        chat_info = bot.rpc.get_full_chat_by_id(accid, chat_id)
-        if chat_info:
-            return _parse_chat_info_is_private(chat_info)
-    except Exception as e:
-        logger.debug(f"get_full_chat_by_id failed: {e}")
-
-    try:
-        contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-        if isinstance(contacts, list) and len(contacts) == 1:
-            return True
-    except Exception as e:
-        logger.error(f"get_chat_contacts failed: {e}")
-
-    return False
+    """True for a 1:1 chat. Raises RuntimeError when the core cannot say (the caller must then
+    treat the chat as not private, and not remember the answer)."""
+    for name in ("get_basic_chat_info", "get_full_chat_by_id"):
+        try:
+            chat_info = getattr(bot.rpc, name)(accid, chat_id)
+            if chat_info:
+                return _parse_chat_info_is_private(chat_info)
+        except Exception as e:
+            logger.debug(f"{name} failed: {e}")
+    raise RuntimeError("chat type unknown")
 
 
 def _get_contact_fingerprint(bot, accid: int, contact_id: int, contact_addr: str = "") -> Optional[str]:
@@ -85,287 +72,227 @@ def _get_contact_fingerprint(bot, accid: int, contact_id: int, contact_addr: str
     return dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
 
 
+# --- small in-memory state, all bounded -------------------------------------------------------
+
+STATE_MAX_ENTRIES = 1000
+AUTH_CACHE_TTL = 60.0       # seconds an authorization verdict per contact is reused
+DENIAL_INTERVAL = 86400.0   # at most one "Access Denied" reply per contact per day
+PUBLIC_REPLY_INTERVAL = 5.0  # at most one /help or /donate reply per contact per 5 s
+DRAFT_TTL = 600.0           # seconds a draft waits for /publish
+MAX_DRAFTS = 20
+
+_state_lock = threading.Lock()
+_reply_times: "OrderedDict[tuple, float]" = OrderedDict()
+_auth_cache: "OrderedDict[int, tuple]" = OrderedDict()
+_chat_private: "OrderedDict[tuple, bool]" = OrderedDict()
+_drafts: "OrderedDict[int, dict]" = OrderedDict()
+_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="publish")
+
+
+def _reset_state() -> None:
+    with _state_lock:
+        _reply_times.clear()
+        _auth_cache.clear()
+        _chat_private.clear()
+        _drafts.clear()
+    database.clear_cache()
+
+
+def _remember(store: OrderedDict, key, value, limit: int = STATE_MAX_ENTRIES) -> None:
+    """Caller holds _state_lock."""
+    store[key] = value
+    store.move_to_end(key)
+    while len(store) > limit:
+        store.popitem(last=False)
+
+
+def _allow_reply(kind: str, contact_id, interval: float) -> bool:
+    now = time.monotonic()
+    key = (kind, contact_id)
+    with _state_lock:
+        last = _reply_times.get(key)
+        if last is not None and now - last < interval:
+            return False
+        _remember(_reply_times, key, now)
+        return True
+
+
+def _run_async(fn) -> None:
+    """Runs slow work (Forgejo calls, file reads) off the event thread, one job at a time."""
+    def _job():
+        try:
+            fn()
+        except Exception:
+            logger.exception("Background job failed")
+    _pool.submit(_job)
+
+
+def _chat_is_private(bot, accid: int, chat_id: int) -> bool:
+    """_is_private_chat, remembered per chat: a chat never changes between 1:1 and group."""
+    key = (accid, chat_id)
+    with _state_lock:
+        if key in _chat_private:
+            return _chat_private[key]
+    try:
+        result = bool(_is_private_chat(bot, accid, chat_id))
+    except Exception:
+        return False
+    with _state_lock:
+        _remember(_chat_private, key, result)
+    return result
+
+
+def _is_admin(bot, accid: int, contact_id: int, contact_addr: str = "") -> bool:
+    """Key-based admin check, reused for AUTH_CACHE_TTL per contact. Costs no RPC when no admin
+    fingerprint is configured, and one RPC per contact per TTL otherwise."""
+    now = time.monotonic()
+    with _state_lock:
+        cached = _auth_cache.get(contact_id)
+        if cached and now < cached[0]:
+            return cached[1]
+    if not database.get_admin_fingerprint():
+        verdict = False
+    else:
+        fp = _get_contact_fingerprint(bot, accid, contact_id, contact_addr)
+        verdict = database.is_authorized_sender("", fp)
+        if not fp:
+            # no key, or the lookup failed: ask again soon instead of locking the admin out for a minute
+            with _state_lock:
+                _remember(_auth_cache, contact_id, (now + 5.0, verdict))
+            return verdict
+    with _state_lock:
+        _remember(_auth_cache, contact_id, (now + AUTH_CACHE_TTL, verdict))
+    return verdict
+
+
+def _discard(bot, accid: int, msg) -> None:
+    """Deletes a message we will not act on, so strangers cannot fill the core's storage."""
+    msg_id = getattr(msg, "id", None)
+    if isinstance(msg_id, int):
+        try:
+            bot.rpc.delete_messages(accid, [msg_id])
+        except Exception as e:
+            logger.debug(f"delete_messages failed: {e}")
+
+
+def _send(bot, accid: int, chat_id: int, text: str):
+    return bot.rpc.send_msg(accid, chat_id, MsgData(text=text))
+
+
+def _deny(bot, accid: int, chat_id: int, msg, contact_id, sender_email: str) -> None:
+    _discard(bot, accid, msg)
+    if _allow_reply("deny", contact_id, DENIAL_INTERVAL):
+        logger.warning(f"Unauthorized message from {sender_email}; answered once, now silent for a day")
+        _send(bot, accid, chat_id, "⛔ Access Denied: You are not authorized to use this bot.")
+    else:
+        logger.debug("Unauthorized message ignored (already answered)")
+
+
 def get_help_message() -> str:
-    admin_email = database.get_admin_email()
-    owner_str = f"Owner: {admin_email}" if admin_email else "Owner: Not claimed (use /initadmin in private chat)"
     return (
-        f"📝 Delta Chat Publish Bot v{VERSION}\n"
-        f"{owner_str}\n\n"
+        f"📝 Delta Chat Publish Bot v{VERSION}\n\n"
         f"Publishing to blog: {forgejo_client.repo_owner}/{forgejo_client.repo_name} ({forgejo_client.branch})\n\n"
         f"📌 How to publish a post:\n"
-        f"Send a message where:\n"
+        f"Send a message in the private chat with the bot where:\n"
         f"• Line 1 = Post Title\n"
         f"• Line 2+ = Post Body (Markdown)\n"
-        f"• Attachments = Photos/files embedded automatically\n\n"
+        f"• Attachments = Photos/files embedded automatically\n"
+        f"The bot shows a draft; send /publish to publish it or /cancel to drop it.\n\n"
         f"⚙️ Available Commands:\n"
         f"• /help - Show this documentation\n"
-        f"• /initadmin - Claim bot ownership (private chat)\n"
-        f"• /status - Check Forgejo Git API connection\n"
-        f"• /list - Show recently published posts\n"
-        f"• /stats - Show bot transport statistics\n"
-        f"• /transports - Show configured mail relays\n"
-        f"• /addtransport <addr> <pass> [host] [port] - Add mail transport\n"
-        f"• /rmtransport <addr> - Remove mail transport\n"
+        f"• /publish - Publish the current draft (admin)\n"
+        f"• /cancel - Drop the current draft (admin)\n"
+        f"• /status - Check Forgejo Git API connection (admin)\n"
+        f"• /list - Show recently published posts (admin)\n"
+        f"• /stats - Show bot statistics (admin)\n"
+        f"• /transports - Show configured mail relays (admin)\n"
+        f"• /addtransport <addr> <pass> [host] [port] - Add mail transport (admin)\n"
+        f"• /rmtransport <addr> - Remove mail transport (admin)\n"
         f"• /donate - Support bot development\n"
     )
 
 
-@dc_cli.on(events.NewMessage)
-def on_new_message(bot, accid: int, event):
-    msg = event.msg
-    sender_addr = msg.from_id
-    if not sender_addr:
+def _max_attachment_bytes() -> int:
+    try:
+        return int(float(os.getenv("MAX_ATTACHMENT_MB", "20")) * 1024 * 1024)
+    except ValueError:
+        return 20 * 1024 * 1024
+
+
+def _confirm_enabled() -> bool:
+    return os.getenv("PUBLISH_CONFIRM", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _safe_error(e: Exception) -> str:
+    """Error text for a chat: only our own short messages, never library or server output."""
+    if isinstance(e, (ForgejoError, ValueError)):
+        return str(e)
+    return "internal error, see the server log"
+
+
+def _handle_initadmin(bot, accid, chat_id, msg, text, contact_id, sender_email) -> None:
+    """Claim ownership. Only possible while no admin key is configured, and only with the claim
+    code from ADMIN_CLAIM_CODE (.env); anyone else gets the ordinary access-denied answer."""
+    if database.get_admin_fingerprint():
+        if _is_admin(bot, accid, contact_id, sender_email):
+            _send(bot, accid, chat_id, "❌ Admin is already set. Use `set_admin.py` on the server to change.")
+        else:
+            _deny(bot, accid, chat_id, msg, contact_id, sender_email)
         return
 
-    # Don't process bot's own messages
-    bot_contact = bot.rpc.get_contact(accid, sender_addr)
-    if bot_contact.get("is_self"):
+    code = (os.getenv("ADMIN_CLAIM_CODE") or "").strip()
+    parts = text.split()
+    given = parts[1] if len(parts) > 1 else ""
+    if not code or not hmac.compare_digest(given.encode("utf-8"), code.encode("utf-8")):
+        _deny(bot, accid, chat_id, msg, contact_id, sender_email)
         return
 
-    sender_email = bot_contact.get("address", "")
-    fingerprint = _get_contact_fingerprint(bot, accid, sender_addr, sender_email) or ""
-    chat_id = msg.chat_id
-    text = (msg.text or "").strip()
-
-    # Command handling
-    if text.startswith("/"):
-        parts = text.split()
-        cmd = parts[0].lower()
-
-        if cmd == "/help" or cmd == "/start":
-            bot.rpc.send_msg(accid, chat_id, MsgData(text=get_help_message()))
-            return
-
-        elif cmd == "/initadmin":
-            if not _is_private_chat(bot, accid, chat_id):
-                bot.rpc.send_msg(
-                    accid, chat_id,
-                    MsgData(text="❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot.")
-                )
-                return
-
-            current_admin = database.get_admin_email()
-            current_fp = database.get_admin_fingerprint()
-            if current_admin or current_fp:
-                bot.rpc.send_msg(
-                    accid, chat_id,
-                    MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change.")
-                )
-                return
-            
-            database.set_config("admin_dc_email", sender_email.lower())
-            if fingerprint:
-                database.set_admin_fingerprint(fingerprint)
-            
-            bot.rpc.send_msg(
-                accid, chat_id,
-                MsgData(text=f"✅ Ownership successfully claimed by {sender_email}!")
-            )
-            return
-
-        elif cmd == "/donate":
-            donate_text = (
-                "☕ Support Delta Chat Publish Bot development!\n\n"
-                "Donate link: https://gluek.info/donate\n"
-                "Thank you for your support!"
-            )
-            bot.rpc.send_msg(accid, chat_id, MsgData(text=donate_text))
-            return
-
-        elif cmd == "/status":
-            configured = forgejo_client.is_configured()
-            conn_ok = forgejo_client.check_connection() if configured else False
-            status_text = (
-                f"⚙️ Bot Diagnostics:\n"
-                f"• Version: v{VERSION}\n"
-                f"• Forgejo Instance: {forgejo_client.base_url}\n"
-                f"• Repository: {forgejo_client.repo_owner}/{forgejo_client.repo_name}\n"
-                f"• Target Branch: {forgejo_client.branch}\n"
-                f"• Layout Format: {os.getenv('BLOG_POST_FORMAT', 'single_file')}\n"
-                f"• API Token Configured: {'✅ Yes' if configured else '❌ No (FORGEJO_TOKEN missing)'}\n"
-                f"• Connection Test: {'✅ OK' if conn_ok else '❌ Failed / Unreachable'}\n"
-            )
-            bot.rpc.send_msg(accid, chat_id, MsgData(text=status_text))
-            return
-
-        elif cmd == "/list":
-            if not database.is_authorized_sender(sender_email, fingerprint):
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="⛔ Access denied. Only administrator can view post list."))
-                return
-
-            recent = database.get_recent_posts(limit=5)
-            if not recent:
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="📭 No published posts logged yet."))
-                return
-
-            lines = ["📚 Recently Published Posts:\n"]
-            for p in recent:
-                t_str = time.strftime('%Y-%m-%d %H:%M', time.localtime(p['created_at']))
-                sha_str = f" (`{p['commit_sha'][:7]}`)" if p['commit_sha'] else ""
-                lines.append(f"• **{p['title']}**\n  Slug: `{p['slug']}` | {t_str}{sha_str}")
-
-            bot.rpc.send_msg(accid, chat_id, MsgData(text="\n".join(lines)))
-            return
-
-        elif cmd == "/stats":
-            posts_count = database.get_posts_count()
-            # Get connectivity
-            connectivity_label = "❓ Unknown"
-            try:
-                connectivity = bot.rpc.get_connectivity(accid)
-                if connectivity >= 4000:
-                    connectivity_label = "🟢 Connected"
-                elif connectivity >= 3000:
-                    connectivity_label = "🔄 Working"
-                elif connectivity >= 2000:
-                    connectivity_label = "🟡 Connecting"
-                else:
-                    connectivity_label = "🔴 Not connected"
-            except Exception:
-                pass
-
-            reply = (
-                f"📊 **Delta Chat Publish Bot Statistics**\n\n"
-                f"• Posts published: {posts_count}\n"
-                f"• Network: {connectivity_label}\n"
-                f"• Mail relays: see /transports\n"
-            )
-
-            bot.rpc.send_msg(accid, chat_id, MsgData(text=reply))
-            return
-
-        elif cmd == "/transports":
-            if not database.is_authorized_sender(sender_email, fingerprint):
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ This command is only for the administrator."))
-                return
-
-            try:
-                transports = bot.rpc.list_transports(accid)
-            except Exception as e:
-                bot.logger.error(f"Failed to list transports: {e}")
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ Failed to list transports. Check server logs."))
-                return
-
-            if not transports:
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="No transports configured."))
-                return
-
-            # Which relay the core really sends through, its send queue, and per-relay
-            # incoming status and storage (see transports_view.py).
-            reply = transports_view.build_transports_report(bot.rpc, accid, transports)
-            bot.rpc.send_msg(accid, chat_id, MsgData(text=reply))
-            return
-
-        elif cmd == "/addtransport":
-            if not database.is_authorized_sender(sender_email, fingerprint):
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ This command is only for the administrator."))
-                return
-
-            if not _is_private_chat(bot, accid, chat_id):
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ For security reasons, /addtransport can only be used in a private 1:1 chat with the bot."))
-                return
-
-            payload = text[len("/addtransport"):].strip()
-            if not payload:
-                bot.rpc.send_msg(accid, chat_id, MsgData(
-                    text="Usage:\n/addtransport DCACCOUNT:server.example\n/addtransport user@example.com password123"
-                ))
-                return
-
-            try:
-                if payload.startswith("DCACCOUNT:") or payload.startswith("http"):
-                    bot.rpc.add_transport_from_qr(accid, payload)
-                    bot.rpc.send_msg(accid, chat_id, MsgData(text="✅ Backup transport added via chatmail URI."))
-                else:
-                    parts = payload.split(None, 1)
-                    if len(parts) < 2:
-                        bot.rpc.send_msg(accid, chat_id, MsgData(
-                            text="❌ Provide both address and password:\n/addtransport user@example.com password123"
-                        ))
-                        return
-                    t_addr, t_pw = parts[0], parts[1]
-                    bot.rpc.add_or_update_transport(accid, {"addr": t_addr, "password": t_pw})
-                    bot.rpc.send_msg(accid, chat_id, MsgData(text=f"✅ Backup transport `{t_addr}` added."))
-            except Exception as e:
-                bot.logger.error(f"Failed to add transport: {e}")
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ Failed to add transport. Check server logs."))
-            return
-
-        elif cmd == "/rmtransport":
-            if not database.is_authorized_sender(sender_email, fingerprint):
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ This command is only for the administrator."))
-                return
-
-            t_addr = text[len("/rmtransport"):].strip()
-            if not t_addr:
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="Usage: /rmtransport user@example.com"))
-                return
-
-            try:
-                transports = bot.rpc.list_transports(accid)
-                transport_addrs = [
-                    (t.get('addr', '') if isinstance(t, dict) else getattr(t, 'addr', ''))
-                    for t in transports
-                ]
-                if len(transport_addrs) <= 1:
-                    bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ Cannot remove the last transport. Add another one first."))
-                    return
-                if t_addr not in transport_addrs:
-                    bot.rpc.send_msg(accid, chat_id, MsgData(text=f"❌ Transport `{t_addr}` not found. Use /transports to see configured relays."))
-                    return
-                bot.rpc.delete_transport(accid, t_addr)
-                bot.rpc.send_msg(accid, chat_id, MsgData(text=f"✅ Transport `{t_addr}` removed."))
-            except Exception as e:
-                bot.logger.error(f"Failed to remove transport: {e}")
-                bot.rpc.send_msg(accid, chat_id, MsgData(text="❌ Failed to remove transport. Check server logs."))
-            return
-
-        elif cmd in ("/setprimary", "/resilient"):
-            if not database.is_authorized_sender(sender_email, fingerprint):
-                bot.rpc.send_msg(accid, chat_id, MsgData(text=f"❌ Only the bot administrator can use {cmd}."))
-                return
-            bot.rpc.send_msg(accid, chat_id, MsgData(text=f"⚠️ {cmd} is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
-            return
-
-    # Check Authorization for publishing
-    if not database.is_authorized_sender(sender_email, fingerprint):
-        logger.warning(f"Unauthorized post attempt from {sender_email} (fp: {fingerprint})")
-        reply = (
-            "⛔ Access Denied: You are not authorized to publish to this blog.\n\n"
-            "If you are the bot administrator, run `/initadmin` to claim ownership."
-        )
-        bot.rpc.send_msg(accid, chat_id, MsgData(text=reply))
+    # the message holds the code: remove it whatever happens next
+    _discard(bot, accid, msg)
+    fingerprint = database.normalize_fingerprint(_get_contact_fingerprint(bot, accid, contact_id, sender_email))
+    if not fingerprint:
+        _send(bot, accid, chat_id, "❌ Cannot claim ownership: no encryption key of yours is known to the bot yet. "
+                                   "Make sure you chat with the bot in an encrypted chat and try again.")
         return
+    database.set_config("admin_dc_email", sender_email.lower())
+    database.set_admin_fingerprint(fingerprint)
+    with _state_lock:
+        _auth_cache.clear()
+    _send(bot, accid, chat_id, "✅ Ownership claimed. Remove ADMIN_CLAIM_CODE from .env.")
 
-    # Handle Post Creation
+
+def _handle_status(bot, accid, chat_id) -> None:
+    configured = forgejo_client.is_configured()
+    conn_ok = forgejo_client.check_connection_cached() if configured else False
+    status_text = (
+        f"⚙️ Bot Diagnostics:\n"
+        f"• Version: v{VERSION}\n"
+        f"• Forgejo Instance: {forgejo_client.base_url}\n"
+        f"• Repository: {forgejo_client.repo_owner}/{forgejo_client.repo_name}\n"
+        f"• Target Branch: {forgejo_client.branch}\n"
+        f"• Layout Format: {os.getenv('BLOG_POST_FORMAT', 'single_file')}\n"
+        f"• API Token Configured: {'✅ Yes' if configured else '❌ No (FORGEJO_TOKEN missing)'}\n"
+        f"• Connection Test: {'✅ OK' if conn_ok else '❌ Failed / Unreachable'}\n"
+    )
+    _send(bot, accid, chat_id, status_text)
+
+
+def _publish(bot, accid: int, chat_id: int, text: str, file_path: Optional[str]) -> None:
+    """Builds the post and commits it. Runs on the worker thread."""
     try:
         title, body, description = parse_message_text(text)
-        
-        # Download attachments if message contains photos/files
+
         attachments = []
-        if msg.file:
-            try:
-                blob_path = msg.file
-                if os.path.exists(blob_path):
-                    with open(blob_path, "rb") as f:
-                        data = f.read()
-                    filename = os.path.basename(blob_path)
-                    attachments.append({"filename": filename, "bytes": data})
-            except Exception as e:
-                logger.error(f"Error reading attached file: {e}")
+        if file_path:
+            if not os.path.isfile(file_path):
+                raise ValueError("the attached file is no longer available")
+            if os.path.getsize(file_path) > _max_attachment_bytes():
+                raise ValueError("attachment is too large")
+            with open(file_path, "rb") as f:
+                data = f.read()
+            attachments.append({"filename": os.path.basename(file_path), "bytes": data})
 
-        if not title and not attachments and not body:
-            bot.rpc.send_msg(
-                accid, chat_id,
-                MsgData(text="⚠️ Cannot publish empty message. Send a title, text, or image.")
-            )
-            return
-
-        # Notify user processing started
-        processing_msg = bot.rpc.send_msg(
-            accid, chat_id,
-            MsgData(text=f"⏳ Packaging and committing post: **{title}**...")
-        )
+        _send(bot, accid, chat_id, f"⏳ Packaging and committing post: **{title}**...")
 
         files_payload, slug, _ = build_post_files_payload(
             title=title,
@@ -373,6 +300,7 @@ def on_new_message(bot, accid: int, event):
             description=description,
             attachments=attachments
         )
+        del attachments
 
         commit_msg = f"Publish post: {title}"
         result = forgejo_client.commit_files(files_payload, commit_msg)
@@ -400,12 +328,228 @@ def on_new_message(bot, accid: int, event):
             f"{post_url_display}{commit_display}\n\n"
             f"Site build pipeline will automatically trigger."
         )
-        bot.rpc.send_msg(accid, chat_id, MsgData(text=success_response))
+        _send(bot, accid, chat_id, success_response)
 
     except Exception as e:
         logger.exception("Failed to publish post via Forgejo API")
-        err_reply = f"❌ **Publishing Failed**: {str(e)}"
-        bot.rpc.send_msg(accid, chat_id, MsgData(text=err_reply))
+        _send(bot, accid, chat_id, f"❌ **Publishing Failed**: {_safe_error(e)}")
+
+
+def _handle_post(bot, accid, chat_id, msg, text) -> None:
+    """A plain message from the admin in the private chat: a draft, published after /publish."""
+    with _state_lock:
+        _drafts.pop(chat_id, None)  # a refused message must not leave an older draft to be published
+    file_path = msg.file if isinstance(getattr(msg, "file", None), str) and msg.file else None
+    if file_path:
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            size = 0
+        if size > _max_attachment_bytes():
+            _send(bot, accid, chat_id,
+                  f"❌ Attachment is too large ({size // (1024 * 1024)} MB, limit {_max_attachment_bytes() // (1024 * 1024)} MB). Nothing was published.")
+            return
+
+    title, body, _ = parse_message_text(text)
+    if not text and not file_path:
+        _send(bot, accid, chat_id, "⚠️ Cannot publish empty message. Send a title, text, or image.")
+        return
+
+    if not _confirm_enabled():
+        _run_async(lambda: _publish(bot, accid, chat_id, text, file_path))
+        return
+
+    with _state_lock:
+        _remember(_drafts, chat_id, {"text": text, "file": file_path, "expires": time.monotonic() + DRAFT_TTL}, MAX_DRAFTS)
+    attach = " + 1 attachment" if file_path else ""
+    _send(bot, accid, chat_id,
+          f"📝 Draft: **{title}** → `{slugify(title)}`{attach}\n"
+          f"Send /publish to publish it (a public commit), or /cancel. A new message replaces this draft; "
+          f"it expires in {int(DRAFT_TTL // 60)} minutes.")
+
+
+def _handle_admin_command(bot, accid, chat_id, msg, text, cmd) -> None:
+    if cmd == "/status":
+        _run_async(lambda: _handle_status(bot, accid, chat_id))
+
+    elif cmd == "/publish":
+        with _state_lock:
+            draft = _drafts.pop(chat_id, None)
+        if not draft or time.monotonic() > draft["expires"]:
+            _send(bot, accid, chat_id, "Nothing to publish. Send the post text first.")
+            return
+        _run_async(lambda: _publish(bot, accid, chat_id, draft["text"], draft["file"]))
+
+    elif cmd == "/cancel":
+        with _state_lock:
+            had = _drafts.pop(chat_id, None) is not None
+        _send(bot, accid, chat_id, "🗑 Draft dropped." if had else "No draft to drop.")
+
+    elif cmd == "/list":
+        recent = database.get_recent_posts(limit=5)
+        if not recent:
+            _send(bot, accid, chat_id, "📭 No published posts logged yet.")
+            return
+
+        lines = ["📚 Recently Published Posts:\n"]
+        for p in recent:
+            t_str = time.strftime('%Y-%m-%d %H:%M', time.localtime(p['created_at']))
+            sha_str = f" (`{p['commit_sha'][:7]}`)" if p['commit_sha'] else ""
+            lines.append(f"• **{p['title']}**\n  Slug: `{p['slug']}` | {t_str}{sha_str}")
+
+        _send(bot, accid, chat_id, "\n".join(lines))
+
+    elif cmd == "/stats":
+        posts_count = database.get_posts_count()
+        connectivity_label = "❓ Unknown"
+        try:
+            connectivity = bot.rpc.get_connectivity(accid)
+            if connectivity >= 4000:
+                connectivity_label = "🟢 Connected"
+            elif connectivity >= 3000:
+                connectivity_label = "🔄 Working"
+            elif connectivity >= 2000:
+                connectivity_label = "🟡 Connecting"
+            else:
+                connectivity_label = "🔴 Not connected"
+        except Exception:
+            pass
+
+        reply = (
+            f"📊 **Delta Chat Publish Bot Statistics**\n\n"
+            f"• Posts published (last 30 days): {posts_count}\n"
+            f"• Network: {connectivity_label}\n"
+            f"• Mail relays: see /transports\n"
+        )
+        _send(bot, accid, chat_id, reply)
+
+    elif cmd == "/transports":
+        try:
+            transports = bot.rpc.list_transports(accid)
+        except Exception as e:
+            bot.logger.error(f"Failed to list transports: {e}")
+            _send(bot, accid, chat_id, "❌ Failed to list transports. Check server logs.")
+            return
+
+        if not transports:
+            _send(bot, accid, chat_id, "No transports configured.")
+            return
+
+        # Which relay the core really sends through, its send queue, and per-relay
+        # incoming status and storage (see transports_view.py).
+        reply = transports_view.build_transports_report(bot.rpc, accid, transports)
+        _send(bot, accid, chat_id, reply)
+
+    elif cmd == "/addtransport":
+        try:
+            payload = text[len("/addtransport"):].strip()
+            if not payload:
+                _send(bot, accid, chat_id,
+                      "Usage:\n/addtransport DCACCOUNT:server.example\n/addtransport user@example.com password123")
+                return
+
+            try:
+                if payload.startswith("DCACCOUNT:") or payload.startswith("http"):
+                    bot.rpc.add_transport_from_qr(accid, payload)
+                    _send(bot, accid, chat_id, "✅ Backup transport added via chatmail URI.")
+                else:
+                    parts = payload.split(None, 1)
+                    if len(parts) < 2:
+                        _send(bot, accid, chat_id,
+                              "❌ Provide both address and password:\n/addtransport user@example.com password123")
+                        return
+                    t_addr, t_pw = parts[0], parts[1]
+                    bot.rpc.add_or_update_transport(accid, {"addr": t_addr, "password": t_pw})
+                    _send(bot, accid, chat_id, f"✅ Backup transport `{t_addr}` added.")
+            except Exception as e:
+                bot.logger.error(f"Failed to add transport: {e}")
+                _send(bot, accid, chat_id, "❌ Failed to add transport. Check server logs.")
+        finally:
+            # the message holds the relay password: do not keep it in the chat
+            _discard(bot, accid, msg)
+
+    elif cmd == "/rmtransport":
+        t_addr = text[len("/rmtransport"):].strip()
+        if not t_addr:
+            _send(bot, accid, chat_id, "Usage: /rmtransport user@example.com")
+            return
+
+        try:
+            transports = bot.rpc.list_transports(accid)
+            transport_addrs = [
+                (t.get('addr', '') if isinstance(t, dict) else getattr(t, 'addr', ''))
+                for t in transports
+            ]
+            if len(transport_addrs) <= 1:
+                _send(bot, accid, chat_id, "❌ Cannot remove the last transport. Add another one first.")
+                return
+            if t_addr not in transport_addrs:
+                _send(bot, accid, chat_id, f"❌ Transport `{t_addr}` not found. Use /transports to see configured relays.")
+                return
+            bot.rpc.delete_transport(accid, t_addr)
+            _send(bot, accid, chat_id, f"✅ Transport `{t_addr}` removed.")
+        except Exception as e:
+            bot.logger.error(f"Failed to remove transport: {e}")
+            _send(bot, accid, chat_id, "❌ Failed to remove transport. Check server logs.")
+
+    elif cmd in ("/setprimary", "/resilient"):
+        _send(bot, accid, chat_id, f"⚠️ {cmd} is deprecated and disabled. {RELAY_SELECTION_NOTE}")
+
+    else:
+        # Never publish text that starts with "/": a mistyped command can hold a password
+        _send(bot, accid, chat_id, f"❓ Unknown command {cmd[:40]}. See /help. Nothing was published.")
+
+
+@dc_cli.on(events.NewMessage(is_info=False))
+def on_new_message(bot, accid: int, event):
+    msg = event.msg
+    if getattr(msg, "is_info", False) is True:
+        return
+    contact_id = msg.from_id
+    if not contact_id:
+        return
+
+    # Don't process bot's own messages
+    contact = bot.rpc.get_contact(accid, contact_id)
+    if contact.get("is_self"):
+        return
+
+    sender_email = contact.get("address", "")
+    chat_id = msg.chat_id
+    text = (msg.text or "").strip()
+
+    # The bot works in 1:1 chats only. In a group it stays silent (nobody can use it to reach the
+    # relay's send quota or the blog) and drops the message.
+    if not _chat_is_private(bot, accid, chat_id):
+        _discard(bot, accid, msg)
+        return
+
+    cmd = text.split()[0].lower() if text.startswith("/") else None
+
+    # Open to everyone, and cheap: no key lookup
+    if cmd in ("/help", "/start", "/donate"):
+        if _allow_reply("public", contact_id, PUBLIC_REPLY_INTERVAL):
+            if cmd == "/donate":
+                _send(bot, accid, chat_id,
+                      "☕ Support Delta Chat Publish Bot development!\n\n"
+                      "Donate link: https://gluek.info/donate\n"
+                      "Thank you for your support!")
+            else:
+                _send(bot, accid, chat_id, get_help_message())
+        return
+
+    if cmd == "/initadmin":
+        _handle_initadmin(bot, accid, chat_id, msg, text, contact_id, sender_email)
+        return
+
+    if not _is_admin(bot, accid, contact_id, sender_email):
+        _deny(bot, accid, chat_id, msg, contact_id, sender_email)
+        return
+
+    if cmd:
+        _handle_admin_command(bot, accid, chat_id, msg, text, cmd)
+    else:
+        _handle_post(bot, accid, chat_id, msg, text)
 
 
 def ensure_configured_account(bot, args) -> None:
@@ -485,6 +629,19 @@ def on_init(bot, args):
         status_text = "Publishes blog posts directly to Git/Astro via Delta Chat"
     bot.rpc.set_config(accid, "selfstatus", status_text)
 
+    # Bound the core's storage: strangers can send messages and attachments that the core keeps
+    # for ever. Delete everything on this device after DELETE_DEVICE_AFTER seconds (default one
+    # day, 0 = keep), and do not auto-download messages larger than the attachment limit (plus base64 overhead).
+    try:
+        delete_after = int(os.environ.get("DELETE_DEVICE_AFTER", "86400"))
+    except ValueError:
+        delete_after = 86400
+    try:
+        bot.rpc.set_config(accid, "delete_device_after", str(max(delete_after, 0)))
+        bot.rpc.set_config(accid, "download_limit", str(_max_attachment_bytes() * 4 // 3 + 1024 * 1024))
+    except Exception as e:
+        bot.logger.error(f"Could not set the storage limits: {e}")
+
     avatar_env = os.environ.get("AVATAR_PATH")
     avatar_paths = []
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -511,6 +668,12 @@ def on_init(bot, args):
 @dc_cli.on_start
 def on_start(bot, _args):
     bot.logger.info(f"🚀 Delta Chat Publish Bot v{VERSION} is running. Waiting for events...")
+    if not database.get_admin_fingerprint():
+        bot.logger.warning(
+            "No valid admin key fingerprint is configured: every message is refused. Set "
+            "ADMIN_DC_FINGERPRINT in .env, run set_admin.py --fingerprint, or set ADMIN_CLAIM_CODE "
+            "and send /initadmin <code> in a private chat."
+        )
 
     # Periodic cleanup of old database records and flushing transport stats
     def _bg_cleanup_worker():

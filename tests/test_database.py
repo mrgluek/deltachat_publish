@@ -91,16 +91,44 @@ class TestDatabase(unittest.TestCase):
         self.assertEqual(fp, fp.upper())  # uppercase
 
     def test_invalid_fingerprint_returns_none(self):
-        database.set_admin_fingerprint("not-a-fingerprint")
+        # a typo must not silently turn key checking off: it is refused
+        with self.assertRaises(ValueError):
+            database.set_admin_fingerprint("not-a-fingerprint")
         self.assertIsNone(database.get_admin_fingerprint())
+
+    def test_stored_invalid_fingerprint_fails_closed(self):
+        database.set_config("admin_dc_fingerprint", "garbage")
+        database.set_config("admin_dc_email", "admin@gluek.info")
+        self.assertIsNone(database.get_admin_fingerprint())
+        self.assertFalse(database.is_authorized_sender("admin@gluek.info", "garbage"))
 
     # --- Authorization ---
 
-    def test_is_authorized_email_only(self):
+    def test_address_alone_never_authorizes(self):
+        # H2: no fingerprint configured -> nobody, even with the admin address as sender
         database.set_config("admin_dc_email", "admin@gluek.info")
-        self.assertTrue(database.is_authorized_sender("admin@gluek.info"))
-        self.assertTrue(database.is_authorized_sender("ADMIN@GLUEK.INFO"))
-        self.assertFalse(database.is_authorized_sender("hacker@evil.com"))
+        self.assertFalse(database.is_authorized_sender("admin@gluek.info"))
+        self.assertFalse(database.is_authorized_sender("admin@gluek.info", ""))
+        self.assertFalse(database.is_authorized_sender("admin@gluek.info", "AABBCCDDAABBCCDDAABBCCDDAABBCCDD"))
+
+    def test_authorization_costs_no_connection_per_call(self):
+        # L6: the fingerprint is cached, 1,000 checks open at most one connection
+        database.set_admin_fingerprint("AABBCCDDAABBCCDDAABBCCDDAABBCCDD")
+        opened = []
+        real = database.get_connection
+        database.get_connection = lambda: (opened.append(1), real())[1]
+        try:
+            for _ in range(1000):
+                self.assertTrue(database.is_authorized_sender("", "AABBCCDDAABBCCDDAABBCCDDAABBCCDD"))
+        finally:
+            database.get_connection = real
+        self.assertLessEqual(len(opened), 1)
+
+    def test_fingerprint_change_is_seen_at_once_in_process(self):
+        database.set_admin_fingerprint("AABBCCDDAABBCCDDAABBCCDDAABBCCDD")
+        self.assertTrue(database.is_authorized_sender("", "AABBCCDDAABBCCDDAABBCCDDAABBCCDD"))
+        database.set_admin_fingerprint("11111111111111111111111111111111")
+        self.assertFalse(database.is_authorized_sender("", "AABBCCDDAABBCCDDAABBCCDDAABBCCDD"))
 
     def test_is_authorized_no_admin_configured(self):
         # No admin set → nobody is authorized

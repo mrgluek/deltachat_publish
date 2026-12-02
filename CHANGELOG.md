@@ -2,6 +2,36 @@
 
 All notable changes to the `deltachat_publish` project will be documented in this file.
 
+## [1.5.0] - 2026-12-01
+
+Fixes from the security and load audit of 1.4.1 (2 high, 5 medium, 8 low findings).
+
+### Security
+- **A mistyped command is never published** (H1): a message that starts with `/` is a command. An unknown one gets "Unknown command" and nothing is committed (before, a typo like `/addtransprt user pass` became a public blog post with the password in it).
+- **Key fingerprint only** (H2): the sender's address is never used for authorization. Without a valid admin fingerprint every message is refused (a warning is logged at start). `set_admin.py --fingerprint` and `set_admin_fingerprint` refuse a value that is not a fingerprint instead of silently switching key checking off. `/help` no longer shows the owner address.
+- **Drafts and 1:1 only** (M1): the bot works in private 1:1 chats only; groups and info/system messages are ignored (no reply, the message is deleted). A message from the admin becomes a draft; `/publish` commits it, `/cancel` drops it, a draft expires after 10 minutes. `PUBLISH_CONFIRM=false` restores publishing at once (still 1:1 only).
+- **Denial rate limit** (M2): one "Access Denied" reply per contact per day, only in private chats, no `/initadmin` hint; the reply and log line happen once, not per message.
+- **Image without secrets** (M3): new `.dockerignore` (`.env*`, `data/`, `.git`, tests, `*.db`). Settings reach the container through `env_file` at run time; the app reads no `.env` file itself.
+- **Core storage bounded** (M4): stranger and group messages are deleted at once; `on_init` sets `delete_device_after` (`DELETE_DEVICE_AFTER`, default 86400 s) and `download_limit` (attachment limit x 4/3 for base64, + 1 MB).
+- **YAML front matter** (M5): title and description are written as JSON strings (valid YAML), so backslashes, quotes and line separators cannot break the site build. Slugs are cut at 80 characters.
+- `/status`, `/stats` are admin-only and the Forgejo connection test is cached for 60 s (L1). Attachments above `MAX_ATTACHMENT_MB` (default 20) are refused before they are read; publishing and `/status` run on a worker thread, one job at a time, so the event thread is never blocked (L2). The Forgejo URL must be https; redirects are not followed (the token is never resent elsewhere); a connection to a loopback/private/link-local address is refused before TLS and the token, checked on the real peer address instead of a separate DNS lookup (L3). `/initadmin` works only while no admin key is configured and only with `ADMIN_CLAIM_CODE` from `.env` (`/initadmin <code>`); the message with the code is deleted (L5). The `/addtransport` message with the relay password is deleted after handling; Forgejo error bodies stay in the log, the chat gets a short message (L8).
+
+### Changed
+- **Container hardening** (L4): runs as uid 10001 (user `bot`), `cap_drop: ALL`, `no-new-privileges`, `mem_limit: 768m`, `pids_limit: 1024`, log rotation (10 MB x 3). The account directory is now mounted at `/home/bot/.config/publishbot` (same host directory `data/publishbot`). **Upgrade:** `update.sh` stops the container once, changes the owner of the existing `data/` to uid 10001 (`chown -R`, `chmod -R o-rwx`; nothing is moved or deleted) and starts it; a manual deploy needs `sudo chown -R 10001:10001 data` first.
+- **Pinned dependencies and base image** (L7): exact versions in `requirements.txt` (unused `aiohttp` removed), `python:3.11-slim` by digest, `curl` no longer installed in the image.
+- `/stats` says "Posts published (last 30 days)" (the log is pruned after 30 days).
+
+### Load
+Per incoming message, 1,000 messages through `on_new_message` with a fake RPC (private chat, admin configured, `tests/test_audit_fixes.py::TestLoadPerMessage` asserts these bounds):
+
+| message | RPC calls 1.4.1 -> 1.5.0 | DB connections 1.4.1 -> 1.5.0 | replies sent 1.4.1 -> 1.5.0 |
+|---|---|---|---|
+| stranger, any text | 3 -> 2 (`get_contact`, `delete_messages`) | 2 -> 0.001 | 1 -> 0.001 |
+| `/help` from anyone | 3 -> 1 | 1 -> 0 | 1 -> 0.001 (one per 5 s per contact) |
+| admin `/stats` | 4 -> 3 | 1 -> 1 | 1 -> 1 |
+
+The first message per contact reads the key fingerprint (1 RPC), reused for 60 s; the first message per chat asks the chat type (1 RPC), reused for ever; the admin fingerprint from the database is cached for 60 s (a change by `set_admin.py` in another process is seen within 2 minutes). A publish no longer does a DNS lookup of its own. All in-memory state is bounded (1,000 entries, 20 drafts). No loop makes a call per item.
+
 ## [1.4.1] - 2026-11-23
 
 ### Fixed
