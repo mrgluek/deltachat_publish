@@ -3,7 +3,7 @@
 # Direct dependencies
 deltabot-cli==8.1.2
 deltachat2[full]==0.10.0
-deltachat-rpc-server==2.66.0
+deltachat-rpc-server==2.71.0
 qrcode==7.4.2
 # Resolved dependencies of the above (pip freeze, Python 3.11)
 appdirs==1.4.4

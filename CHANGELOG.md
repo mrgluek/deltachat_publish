@@ -2,6 +2,11 @@
 
 All notable changes to the `deltachat_publish` project will be documented in this file.
 
+## [1.5.1] - 2026-12-19
+
+### Changed
+- **Delta Chat Core 2.71.0**: `deltachat-rpc-server` is pinned to 2.71.0 (was 2.66.0). Checked against the core changelog: the fields core removed since 2.66 (`show_padlock`, `is_encrypted`, `is_key_contact`, `Mailinglist`) are not read anywhere in the bot or its tests. All 126 unit tests pass with the real 2.71.0 wheel, and the rpc server starts and answers (version, account creation, config, contact lookup). No relay end-to-end test in this repository, so none was run.
+
 ## [1.5.0] - 2026-12-01
 
 Fixes from the security and load audit of 1.4.1 (2 high, 5 medium, 8 low findings).
