@@ -19,7 +19,7 @@ import transports_view
 from forgejo_client import ForgejoClient, ForgejoError
 from post_builder import parse_message_text, build_post_files_payload, slugify
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("deltachat_publish")
