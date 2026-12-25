@@ -24,8 +24,9 @@ Following **IndieWeb / POSSE** principles, your Git repository remains the singl
 - **End-to-End Encryption (E2EE)**: All communication between the Delta Chat client and the bot is fully encrypted using OpenPGP / Autocrypt over Chatmail.
 - **Key-Based Admin Verification**: The sender's OpenPGP key fingerprint (read from the core's encryption info) is checked against the admin fingerprint set via `ADMIN_DC_FINGERPRINT`, `set_admin.py` or `/initadmin <claim code>`. Only the key counts, never the email address, so the admin keeps access whichever relay their client sends from. Without a valid fingerprint every message is refused.
 - **Publishing needs a confirmation**: the admin's message becomes a draft; `/publish` commits it, `/cancel` drops it. It works in the private 1:1 chat only; groups and system messages are ignored (`PUBLISH_CONFIRM=false` publishes at once, still private chat only). A message that starts with `/` is always a command: a mistyped command gets an error, never a post.
-- **Strangers**: answered once per day (denial text only, in the private chat; groups get no reply); their messages are deleted at once, and the core deletes everything on the device after `DELETE_DEVICE_AFTER` seconds (default one day). `/status`, `/stats`, `/list` and all relay commands are admin-only. The message of `/addtransport` (it holds a password) is deleted after handling.
-- **Forgejo connection**: https only, redirects are never followed (the token is not resent to another host), and a connection to a loopback/private/link-local address is refused before the token is sent. Attachments above `MAX_ATTACHMENT_MB` (default 20) are refused. Publishing and `/status` run on a worker thread, not on the event thread.
+- **Strangers**: answered once per day (denial text only, in the private chat; groups, bot accounts and system messages get no reply), and all replies to non-admins together are limited to 20, refilled over an hour; their messages are deleted at once, and the core deletes everything on the device after `DELETE_DEVICE_AFTER` seconds (default one day). `/status`, `/stats`, `/list` and all relay commands are admin-only. The message of `/addtransport` (it holds a password) is deleted after handling.
+- **Forgejo connection**: https only, redirects are never followed (the token is not resent to another host), and a connection to a loopback/private/link-local address is refused before the token is sent. Attachments above `MAX_ATTACHMENT_MB` (default 20) are refused.
+- **Attachments**: only photos (JPEG, PNG, GIF, WebP, AVIF), audio and video (MP4, M4A, MOV, WebM, MP3, AAC, OGG, Opus) and PDF, with content that matches the extension. The file is committed under a name made from its content. EXIF, GPS, XMP and comments are removed from JPEG, PNG and WebP (orientation kept); other types keep their metadata. Publishing and `/status` run on a worker thread, not on the event thread.
 - **Container**: the image runs as an unprivileged user (uid 10001) with all capabilities dropped, `no-new-privileges`, memory and process limits and log rotation. `.env` and `data/` are never copied into the image (`.dockerignore`); the settings reach the container through `env_file` at run time.
 - **Protected API Credentials**: Forgejo API personal access tokens (`FORGEJO_TOKEN`) are strictly isolated inside server environment variables (`.env`) and never exposed over chat or client logs.
 
@@ -41,14 +42,14 @@ Title of Your Post
 This is the body of the post in Markdown format.
 You can write multiple paragraphs.
 
-[Attach photo(s) or file(s)]
+[Attach a photo, audio, video or PDF]
 ```
 
 The bot will:
 1. Extract Title from Line 1.
 2. Transliterate Title into a clean URL slug.
 3. Automatically trim the first 150 characters of the body for the YAML `description`.
-4. Upload all attached photos and insert Markdown image tags `![filename](path)` automatically.
+4. Upload the attached file and insert a Markdown image tag `![filename](path)` automatically.
 5. Create a single commit via Forgejo API and reply with success confirmation & commit link.
 
 ---
@@ -112,7 +113,11 @@ This binds your key fingerprint to the bot (the message with the code is deleted
 
 Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v1.2.2` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` (in `.env` or `.env.local`) pings a healthcheck on start, success and failure. Pushing a `vX.Y.Z` tag publishes the GitHub release with that version's `CHANGELOG.md` section.
 
-Since 1.5.0 the container runs as uid 10001 (not root). On the first update `update.sh` stops the container once and changes the owner of the existing `data/` to that user (nothing is moved or deleted); a manual `docker compose up` needs `mkdir -p data/publishbot && sudo chown -R 10001:10001 data` first. Dependencies are pinned in `requirements.txt` and the base image by digest; change them on purpose.
+`update.sh` notes the deployed commit in `.deployed`, so a failed build or start is tried again on the next run, and it pings success only while the container is running (a container stopped by hand is reported, not started). It reads only `MONITOR_URL` and `UPDATE_REF` from `.env` / `.env.local`, as plain `KEY=value` lines, and sets both files to owner-only access.
+
+`set_admin.py --reset` revokes the admin, including the one from `ADMIN_DC_FINGERPRINT`, until a new fingerprint is set with `set_admin.py --fingerprint` (or claimed with `/initadmin` if a claim code is configured). Restart the container right after it (`docker compose up -d --force-recreate`): the running bot may accept the old key for up to about 2 minutes from its caches.
+
+Since 1.5.0 the container runs as uid 10001 (not root). On the first update `update.sh` stops the container once and changes the owner of the existing `data/` to that user (nothing is moved or deleted); a manual `docker compose up` needs `mkdir -p data/publishbot && sudo chown -R 10001:10001 data` first. Direct dependencies are listed in `requirements.in`, locked with hashes in `requirements.txt` (the command is at the top of `requirements.in`), and the base image is pinned by digest; change them on purpose.
 
 Releasing: merge, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin vX.Y.Z`.
 

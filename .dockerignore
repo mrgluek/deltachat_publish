@@ -17,3 +17,9 @@ venv/
 update.sh
 *.md
 !LICENSE
+# written by update.sh
+.deployed
+# written in the checkout by cron and update runs; in the image they would change it on every build
+*.log
+.update.lock
+*.bak-*

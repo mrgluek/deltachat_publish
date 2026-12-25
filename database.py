@@ -126,6 +126,9 @@ def _db_admin_fingerprint() -> Optional[str]:
     return value
 
 
+REVOKED = "revoked"  # stored by set_admin.py --reset; not a fingerprint, so it authorizes nobody
+
+
 def get_admin_fingerprint() -> Optional[str]:
     """The configured admin key fingerprint (database first, then ADMIN_DC_FINGERPRINT), or None.
 
@@ -147,6 +150,12 @@ def set_admin_fingerprint(fp: str):
         set_config("admin_dc_fingerprint", cleaned)
     else:
         set_config("admin_dc_fingerprint", "")
+
+
+def revoke_admin_fingerprint():
+    """Nobody is authorized until a new fingerprint is stored. Unlike an empty value, the stored
+    marker also keeps ADMIN_DC_FINGERPRINT from being used."""
+    set_config("admin_dc_fingerprint", REVOKED)
 
 
 def is_authorized_sender(sender_addr: str = "", fingerprint: Optional[str] = None) -> bool:

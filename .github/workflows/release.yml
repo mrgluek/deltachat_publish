@@ -10,13 +10,15 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check the version and take the notes from CHANGELOG.md
         run: |
@@ -47,18 +49,22 @@ jobs:
   notify:
     needs: release
     runs-on: ubuntu-latest
+    permissions: {}
     container:
-      image: curlimages/curl:latest
+      # pinned by digest (curlimages/curl:latest, checked 2026-12-25); update it on purpose
+      image: curlimages/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
     steps:
       - name: Send notification
         env:
           MESSAGE: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
         run: |
           SUBJECT=$(printf '%s\n' "$MESSAGE" | head -n 1)
           curl -H "Title: $SUBJECT" \
                -H "Tags: robot,memo" \
-               -d "Author: ${{ github.actor }}
-               Link: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}" \
+               -d "Author: $ACTOR
+               Link: $RELEASE_URL" \
                https://ntfy.gluek.info/publish_changelog
 
       - name: Trigger Home Assistant Add-ons Sync
@@ -71,7 +77,7 @@ jobs:
                  -H "Authorization: Bearer $SYNC_TOKEN" \
                  -H "X-GitHub-Api-Version: 2022-11-28" \
                  https://api.github.com/repos/mrgluek/hass-addons-deltachat/dispatches \
-                 -d '{"event_type":"bot-updated","client_payload":{"addon":"publish","version":"${{ github.ref_name }}"}}'
+                 -d "$(printf '{"event_type":"bot-updated","client_payload":{"addon":"publish","version":"%s"}}' "$GITHUB_REF_NAME")"
             echo "Successfully dispatched bot-updated for publish"
           else
             echo "SYNC_TOKEN secret not configured, skipping dispatch"
