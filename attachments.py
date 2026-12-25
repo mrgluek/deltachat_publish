@@ -69,6 +69,12 @@ def prepare(data: bytes, ext: str) -> Tuple[str, bytes]:
     return f"{hashlib.sha256(data).hexdigest()[:16]}.{ext}", data
 
 
+# Segments (JPEG) or chunks (PNG, WebP) an image may consist of. Each one costs an object while the
+# file is taken apart, so millions of tiny ones would use far more memory than the file is big.
+# Real files have a few hundred at most (PNG: some thousands, its pixel data comes in pieces).
+MAX_BLOCKS = 10_000
+
+
 # --- metadata removal -------------------------------------------------------------------------
 # Lossless: the image data is copied as it is, only metadata blocks are left out. The one thing
 # kept from EXIF is the orientation, without which a camera photo would be shown rotated.
@@ -107,6 +113,7 @@ def _strip_jpeg(data: bytes) -> bytes:
         raise ValueError("not a JPEG")
     parts = []
     orientation = None
+    segments = 0
     pos = 2
     while True:
         if data[pos] != 0xFF:
@@ -118,9 +125,12 @@ def _strip_jpeg(data: bytes) -> bytes:
         if marker == 0xD9:
             parts.append(b"\xff\xd9")
             break
+        # restart markers belong inside compressed data, which is skipped as a whole below
         if marker == 0x01 or 0xD0 <= marker <= 0xD7:
-            parts.append(bytes((0xFF, marker)))
-            continue
+            raise ValueError("unexpected marker")
+        segments += 1
+        if segments > MAX_BLOCKS:
+            raise ValueError("too many segments")
         length = int.from_bytes(data[pos:pos + 2], "big")
         if length < 2 or pos + length > len(data):
             raise ValueError("bad segment length")
@@ -158,7 +168,11 @@ def _strip_png(data: bytes) -> bytes:
         raise ValueError("not a PNG")
     parts = [data[:8]]
     pos = 8
+    chunks = 0
     while pos < len(data):
+        chunks += 1
+        if chunks > MAX_BLOCKS:
+            raise ValueError("too many chunks")
         length = int.from_bytes(data[pos:pos + 4], "big")
         kind = data[pos + 4:pos + 8]
         end = pos + 12 + length
@@ -187,7 +201,11 @@ def _strip_webp(data: bytes) -> bytes:
     orientation = None
     extended = None  # index of the VP8X chunk, which flags the metadata chunks
     pos = 12
+    chunks = 0
     while pos < total:
+        chunks += 1
+        if chunks > MAX_BLOCKS:
+            raise ValueError("too many chunks")
         kind = data[pos:pos + 4]
         length = int.from_bytes(data[pos + 4:pos + 8], "little")
         end = pos + 8 + length + (length & 1)

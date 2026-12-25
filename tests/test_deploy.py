@@ -1,5 +1,6 @@
 """update.sh and the release workflow. update.sh runs against local repositories, with stand-ins for
 docker, curl and sleep on PATH."""
+import fnmatch
 import os
 import re
 import shutil
@@ -13,12 +14,24 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DOCKER = r"""#!/bin/sh
 echo "$*" >> "$STATE/docker.log"
 case "$*" in
-  "compose build") [ ! -e "$STATE/fail_build" ] ;;
+  "compose build") [ ! -e "$STATE/fail_build" ] && cat release > "$STATE/built" ;;
   "compose stop") echo exited > "$STATE/status" ;;
   "compose run"*) [ ! -e "$STATE/fail_chown" ] ;;
-  "compose up -d") if [ -e "$STATE/crash" ]; then echo restarting; else echo running; fi > "$STATE/status" ;;
+  "compose up -d"*)
+    # like Compose: a new container (restart count 0) only for a new image or when forced
+    case "$*" in *--force-recreate*) rm -f "$STATE/image" ;; esac
+    cmp -s "$STATE/built" "$STATE/image" || echo 0 > "$STATE/restarts"
+    cp "$STATE/built" "$STATE/image" 2>/dev/null
+    echo running > "$STATE/status" ;;
+  inspect*RestartCount*) cat "$STATE/restarts" 2>/dev/null ;;
   inspect*) cat "$STATE/status" 2>/dev/null ;;
 esac
+"""
+# A bot that crashes after start has been restarted by the time the script looks again, and is
+# "running" at that very moment
+SLEEP = """#!/bin/sh
+echo "sleep $1" >> "$STATE/docker.log"
+if [ -e "$STATE/crash" ]; then echo $(($(cat "$STATE/restarts") + 1)) > "$STATE/restarts"; fi
 """
 CURL = """#!/bin/sh
 for last; do :; done
@@ -36,7 +49,7 @@ class TestUpdateScript(unittest.TestCase):
         stubs = os.path.join(tmp.name, "bin")
         os.makedirs(self.state)
         os.makedirs(stubs)
-        for name, body in (("docker", DOCKER), ("curl", CURL), ("sleep", "#!/bin/sh\n")):
+        for name, body in (("docker", DOCKER), ("curl", CURL), ("sleep", SLEEP)):
             path = os.path.join(stubs, name)
             with open(path, "w") as f:
                 f.write(body)
@@ -139,10 +152,11 @@ class TestUpdateScript(unittest.TestCase):
     def test_no_success_ping_unless_the_container_runs(self):
         self.flag("crash")
         self.release("v1.1.0")
-        for _ in range(2):
+        for attempt in range(2):
             code, docker, pings = self.update()
             self.assertNotEqual(code, 0, self.output)
-            self.assertIn("compose up -d", docker)
+            # the retry replaces the container, so its count starts from zero again
+            self.assertIn("compose up -d" + (" --force-recreate" if attempt else ""), docker)
             self.assertNotIn("http://hc.example/x", pings)
         self.flag("crash", on=False)
         self.assertEqual(self.update()[0], 0, self.output)
@@ -151,8 +165,29 @@ class TestUpdateScript(unittest.TestCase):
             f.write("exited\n")
         code, docker, pings = self.update()
         self.assertNotEqual(code, 0)
-        self.assertNotIn("compose up -d", docker)
+        self.assertFalse([line for line in docker if line.startswith("compose up")], docker)
         self.assertEqual(pings[-1], "http://hc.example/x/fail")
+
+    def test_waits_before_it_checks_the_container(self):
+        code, docker, _ = self.update()
+        self.assertEqual(code, 0, self.output)
+        after_start = docker[docker.index("compose up -d") + 1:]
+        self.assertEqual(after_start[0], "sleep 10")
+        self.assertTrue(any(line.startswith("inspect") for line in after_start[1:]), after_start)
+
+    def test_an_old_restart_does_not_block_later_deploys(self):
+        self.update()
+        with open(os.path.join(self.state, "restarts"), "w") as f:
+            f.write("3\n")
+        code, docker, pings = self.update()  # deployed and running: nothing to do
+        self.assertEqual(code, 0, self.output)
+        self.assertNotIn("compose build", docker)
+        code, docker, pings = self.update("-f")  # same image: only a new container starts from zero
+        self.assertEqual(code, 0, self.output)
+        self.assertIn("compose up -d --force-recreate", docker)
+        code, docker, pings = self.update("-f")  # no restarts: the running container is left alone
+        self.assertIn("compose up -d", docker)
+        self.assertNotIn("compose up -d --force-recreate", docker)
 
     def test_env_files_are_read_not_executed(self):
         marker = os.path.join(self.state, "executed")
@@ -173,6 +208,14 @@ class TestUpdateScript(unittest.TestCase):
         self.assertEqual(self.update()[0], 0, self.output)
         for name in (".env", ".env.local"):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.work, name)).st_mode), 0o600, name)
+
+
+class TestDockerignore(unittest.TestCase):
+    def test_files_written_in_the_checkout_stay_out_of_the_image(self):
+        with open(os.path.join(ROOT, ".dockerignore")) as f:
+            patterns = [line.strip() for line in f if line.strip() and line[0] not in "#!"]
+        for name in ("update.log", ".update.lock", ".deployed", "update.sh.bak-20260101", ".env", ".env.local"):
+            self.assertTrue(any(fnmatch.fnmatchcase(name, p) for p in patterns), name)
 
 
 class TestReleaseWorkflow(unittest.TestCase):

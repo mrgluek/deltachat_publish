@@ -23,6 +23,8 @@ def main():
         database.set_config("admin_dc_email", "")
         database.revoke_admin_fingerprint()
         print("✅ Admin revoked: nobody is authorized until a new fingerprint is set.")
+        print("⚠️ Restart the container now (docker compose up -d --force-recreate): the running bot "
+              "may accept the old key for up to about 2 minutes from its caches.")
         if os.getenv("ADMIN_DC_FINGERPRINT", "").strip():
             print("⚠️ ADMIN_DC_FINGERPRINT is still set. It is now ignored; remove it from .env.")
         if os.getenv("ADMIN_CLAIM_CODE", "").strip():

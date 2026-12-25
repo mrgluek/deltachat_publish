@@ -47,6 +47,10 @@ done
 container_running() {
     [ "$(docker inspect -f '{{.State.Status}}' deltachat_publish 2>/dev/null)" = "running" ]
 }
+# How often Docker has restarted the container since it was created; empty if there is none
+restart_count() {
+    docker inspect -f '{{.RestartCount}}' deltachat_publish 2>/dev/null || true
+}
 
 hc_ping() {
     [ -n "$MONITOR_URL" ] && curl -fsS -m 10 --retry 5 -o /dev/null "${MONITOR_URL}${1:-}" || true
@@ -137,9 +141,19 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$DEPLOYED" != "$REMOTE" ] || [ "$FORCE" = tru
             -c 'chown -R 10001:10001 /app/data && chmod -R o-rwx /app/data' \
             || { docker compose up -d || true; fail "Could not change the owner of data/ to uid 10001."; }
     fi
-    docker compose up -d
+    # A container that was restarted before is replaced, so that a count above zero after the wait
+    # can only come from this start
+    recreate=""
+    restarts=$(restart_count)
+    if [ -n "$restarts" ] && [ "$restarts" != "0" ]; then
+        recreate="--force-recreate"
+    fi
+    docker compose up -d ${recreate:+"$recreate"}
     sleep 10  # `up -d` also succeeds when the bot exits right after starting
-    container_running || fail "The container is not running after the update (docker compose logs deltachat_publish)."
+    # a crash loop can look "running" at this moment; the restart count shows it
+    if ! container_running || [ "$(restart_count)" != "0" ]; then
+        fail "The container did not stay up after the update (docker compose logs deltachat_publish)."
+    fi
     git rev-parse HEAD > .deployed
     docker image prune -f || echo "⚠️ Could not remove old images."
     echo "✅ Operation completed: $(git describe --tags --always)."

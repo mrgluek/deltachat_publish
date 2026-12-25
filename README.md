@@ -115,7 +115,7 @@ Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX
 
 `update.sh` notes the deployed commit in `.deployed`, so a failed build or start is tried again on the next run, and it pings success only while the container is running (a container stopped by hand is reported, not started). It reads only `MONITOR_URL` and `UPDATE_REF` from `.env` / `.env.local`, as plain `KEY=value` lines, and sets both files to owner-only access.
 
-`set_admin.py --reset` revokes the admin, including the one from `ADMIN_DC_FINGERPRINT`, until a new fingerprint is set with `set_admin.py --fingerprint` (or claimed with `/initadmin` if a claim code is configured).
+`set_admin.py --reset` revokes the admin, including the one from `ADMIN_DC_FINGERPRINT`, until a new fingerprint is set with `set_admin.py --fingerprint` (or claimed with `/initadmin` if a claim code is configured). Restart the container right after it (`docker compose up -d --force-recreate`): the running bot may accept the old key for up to about 2 minutes from its caches.
 
 Since 1.5.0 the container runs as uid 10001 (not root). On the first update `update.sh` stops the container once and changes the owner of the existing `data/` to that user (nothing is moved or deleted); a manual `docker compose up` needs `mkdir -p data/publishbot && sudo chown -R 10001:10001 data` first. Direct dependencies are listed in `requirements.in`, locked with hashes in `requirements.txt` (the command is at the top of `requirements.in`), and the base image is pinned by digest; change them on purpose.
 

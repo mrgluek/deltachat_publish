@@ -8,10 +8,10 @@ Fixes from a second review of 1.5.1.
 
 ### Changed
 - **Attachment types**: only photos (JPEG, PNG, GIF, WebP, AVIF), audio and video (MP4, M4A, MOV, WebM, MP3, AAC, OGG, Opus) and PDF can be published. The content has to match the extension. The committed file name is made from the content.
-- **Photo metadata**: EXIF, GPS, XMP and comments are removed from JPEG, PNG and WebP before the commit, without re-encoding (the orientation is kept). Other types are committed as they are.
-- **`set_admin.py --reset`** revokes the admin: `ADMIN_DC_FINGERPRINT` is no longer used afterwards, until a new fingerprint is set.
+- **Photo metadata**: EXIF, GPS, XMP and comments are removed from JPEG, PNG and WebP before the commit, without re-encoding (the orientation is kept). Other types are committed as they are. An image that is damaged or made of more than 10,000 segments or chunks is refused.
+- **`set_admin.py --reset`** revokes the admin: `ADMIN_DC_FINGERPRINT` is no longer used afterwards, until a new fingerprint is set. Restart the container after it: the running bot may accept the old key for up to about 2 minutes.
 - **Replies to non-admins** share one allowance of 20, refilled over an hour. The admin is not held back by it.
-- **`update.sh`** records what it has deployed in `.deployed`. A failed build or start is tried again on the next run, and the healthcheck gets a success ping only while the container is running. A container stopped by hand is reported as a failure, not started. The first run after upgrading builds and starts once more.
+- **`update.sh`** records what it has deployed in `.deployed`. A failed build or start is tried again on the next run, and the healthcheck gets a success ping only while the container is running (and, right after a deploy, has not been restarted by Docker). A container stopped by hand is reported as a failure, not started. The first run after upgrading builds and starts once more.
 - **`.env` / `.env.local`** are no longer executed by `update.sh`: only `MONITOR_URL` and `UPDATE_REF` are read, as plain `KEY=value` lines. The script sets both files to owner-only access.
 - **Delta Chat Core 2.73.0** (`deltachat-rpc-server`, was 2.71.0).
 - **Dependencies are locked with hashes**: `requirements.in` lists the direct ones, `requirements.txt` is compiled from it.

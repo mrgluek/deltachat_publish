@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import tempfile
+import tracemalloc
 import unittest
 import zlib
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 # imported first: it installs the library stand-ins and the temporary database
 from test_audit_fixes import ADMIN_FP, OTHER_FP, Base, event, info, make_bot, sent
 
+import attachments
 import bot
 import database
 import set_admin
@@ -296,6 +298,61 @@ class TestAttachments(Attachments):
         self.commit_mock.assert_not_called()
 
 
+class TestAllowedMedia(Attachments):
+    def test_audio_and_video_types_are_committed_unchanged(self):
+        samples = {
+            "clip.webm": b"\x1a\x45\xdf\xa3 webm data",
+            "clip.mp4": b"\x00\x00\x00\x18ftypisom data",
+            "voice.m4a": b"\x00\x00\x00\x18ftypM4A  data",
+            "clip.MOV": b"\x00\x00\x00\x14ftypqt   data",
+            "still.avif": b"\x00\x00\x00\x1cftypavif data",
+        }
+        for name, content in samples.items():
+            self.post(name, content)
+            path, committed, _ = self.committed()
+            self.assertRegex(path, r"/[0-9a-f]{16}\." + name.rsplit(".", 1)[1].lower() + "$", name)
+            self.assertEqual(committed, content, name)
+        self.assertEqual(self.commit_mock.call_count, len(samples))
+
+
+class TestImageBlockLimits(unittest.TestCase):
+    """A file made of very many tiny blocks is refused before it costs memory."""
+
+    SIZE = 4 * 1024 * 1024
+
+    def assert_refused_cheaply(self, data, ext):
+        tracemalloc.start()
+        try:
+            with self.assertRaises(attachments.AttachmentError):
+                attachments.prepare(data, ext)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 2 * self.SIZE)
+
+    def test_default_limit(self):
+        self.assertEqual(attachments.MAX_BLOCKS, 10_000)
+
+    def test_jpeg_markers_outside_compressed_data(self):
+        for marker in (b"\xff\xd0", b"\xff\xd7", b"\xff\x01"):
+            self.assert_refused_cheaply(b"\xff\xd8" + marker * (self.SIZE // 2) + b"\xff\xd9", "jpg")
+            with self.assertRaises(attachments.AttachmentError):
+                attachments.prepare(b"\xff\xd8" + marker + b"\xff\xd9", "jpg")
+
+    def test_too_many_jpeg_segments(self):
+        self.assert_refused_cheaply(b"\xff\xd8" + b"\xff\xdb\x00\x02" * (self.SIZE // 4) + b"\xff\xd9", "jpg")
+
+    def test_too_many_png_chunks(self):
+        self.assert_refused_cheaply(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IDAT", b"") * (self.SIZE // 12), "png")
+
+    def test_too_many_webp_chunks(self):
+        self.assert_refused_cheaply(webp(*[(b"VP8 ", b"")] * (self.SIZE // 8)), "webp")
+
+    def test_many_blocks_within_the_limit_are_fine(self):
+        data = b"\xff\xd8" + jpeg_segment(0xDB, b"t") * attachments.MAX_BLOCKS + b"\xff\xd9"
+        self.assertEqual(attachments.prepare(data, "jpg")[1], data)
+
+
 class TestRevoke(Base):
     def reset(self, **env):
         out = io.StringIO()
@@ -313,6 +370,11 @@ class TestRevoke(Base):
             self.assertIn("ADMIN_DC_FINGERPRINT is still set", printed)
             database.set_admin_fingerprint(OTHER_FP)
             self.assertEqual(database.get_admin_fingerprint(), OTHER_FP)
+
+    def test_reset_asks_for_a_restart(self):
+        printed = self.reset()
+        self.assertIn("Restart the container now", printed)
+        self.assertIn("2 minutes", printed)
 
     def test_reset_warns_about_a_claim_code_without_printing_it(self):
         printed = self.reset(ADMIN_CLAIM_CODE="c0de-c0de")
