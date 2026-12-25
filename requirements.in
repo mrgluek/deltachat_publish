@@ -1,0 +1,7 @@
+# Direct dependencies, exact versions, so a rebuild on the server never brings in untested code.
+# Upgrade on purpose, run the tests, then recompile (core upgrades: read the core changelog first):
+#   uv pip compile requirements.in --universal --python-version 3.11 --generate-hashes --no-strip-extras -o requirements.txt
+deltabot-cli==8.1.2
+deltachat2[full]==0.10.0
+deltachat-rpc-server==2.73.0
+qrcode==7.4.2

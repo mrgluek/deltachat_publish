@@ -17,3 +17,5 @@ venv/
 update.sh
 *.md
 !LICENSE
+# written by update.sh
+.deployed

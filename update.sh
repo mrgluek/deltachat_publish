@@ -16,8 +16,37 @@ main() {
 
 # --- HEALTHCHECKS & ENV SUPPORT ---
 # MONITOR_URL (in .env or .env.local) pings a healthcheck on start, success and failure.
-[ -f .env ] && . .env
-[ -f .env.local ] && . .env.local
+# Only MONITOR_URL and UPDATE_REF are read from those files, as plain KEY=value lines: they also
+# hold passwords and tokens, and are not shell scripts. .env.local wins over .env.
+read_setting() {
+    local file line value
+    for file in .env .env.local; do
+        [ -f "$file" ] || continue
+        line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" "$file" | tail -n 1) || true
+        [ -n "$line" ] || continue
+        value=${line#*=}
+        value=${value%$'\r'}
+        case "$value" in
+            \"*) value=${value#\"}; value=${value%%\"*} ;;
+            \'*) value=${value#\'}; value=${value%%\'*} ;;
+            *) value=${value%%[[:space:]]*} ;;
+        esac
+        printf -v "$1" '%s' "$value"
+    done
+}
+read_setting MONITOR_URL
+read_setting UPDATE_REF
+
+# The files with secrets are for their owner only
+for file in .env .env.local; do
+    if [ -f "$file" ]; then
+        chmod go-rwx "$file" 2>/dev/null || echo "⚠️ Could not restrict the permissions of $file."
+    fi
+done
+
+container_running() {
+    [ "$(docker inspect -f '{{.State.Status}}' deltachat_publish 2>/dev/null)" = "running" ]
+}
 
 hc_ping() {
     [ -n "$MONITOR_URL" ] && curl -fsS -m 10 --retry 5 -o /dev/null "${MONITOR_URL}${1:-}" || true
@@ -79,18 +108,26 @@ if [ "$1" = "-f" ] || [ "$1" = "--force" ]; then
     FORCE=true
 fi
 
-if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
+# .deployed holds the commit that was last built and seen running. The checked out commit alone
+# says nothing: a build or start that failed after `git reset` must be tried again.
+DEPLOYED=$(cat .deployed 2>/dev/null || true)
+
+if [ "$LOCAL" != "$REMOTE" ] || [ "$DEPLOYED" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
-    else
+    elif [ "$LOCAL" != "$REMOTE" ]; then
         echo "🆕 Deploying $WHAT..."
         git reset --hard "$REMOTE"
+    else
+        echo "🔁 $WHAT is checked out but not recorded as deployed: building and starting it..."
     fi
+    rm -f .deployed
     docker compose build
     # Since 1.5.0 the container runs as uid 10001, not root. Once, give it the existing data/ (the
     # account keys and publish.db were created by root). Nothing is deleted or moved. The running
     # container is stopped first so it cannot create new root-owned files meanwhile.
-    mkdir -p data/publishbot
+    # data/ belongs to uid 10001 and is closed to others, so only root (or that user) can look inside
+    mkdir -p data/publishbot 2>/dev/null || echo "⚠️ Cannot look inside data/ as this user, leaving it as it is."
     if [ -n "$(find data ! -uid 10001 -print -quit 2>/dev/null || true)" ]; then
         echo "🔧 One-time: giving data/ to the container user (uid 10001)..."
         docker compose stop || true
@@ -98,12 +135,16 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
             --entrypoint sh deltachat_publish \
             -c 'chown -R 10001:10001 /app/data && chmod -R o-rwx /app/data' \
-            || fail "Could not change the owner of data/ to uid 10001."
+            || { docker compose up -d || true; fail "Could not change the owner of data/ to uid 10001."; }
     fi
     docker compose up -d
-    docker image prune -f
+    sleep 10  # `up -d` also succeeds when the bot exits right after starting
+    container_running || fail "The container is not running after the update (docker compose logs deltachat_publish)."
+    git rev-parse HEAD > .deployed
+    docker image prune -f || echo "⚠️ Could not remove old images."
     echo "✅ Operation completed: $(git describe --tags --always)."
 else
+    container_running || fail "$WHAT is deployed but the container is not running. Start it with ./update.sh -f."
     echo "✅ Already on $WHAT (via $ACTIVE_REMOTE). Use -f to force rebuild."
 fi
 

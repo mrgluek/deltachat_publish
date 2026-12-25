@@ -351,15 +351,16 @@ class TestL2AttachmentLimit(Base):
 
     def test_attachment_within_limit_is_published(self):
         self.make_admin()
+        jpeg = b"\xff\xd8\xff\xdb\x00\x04\x00\x00\xff\xda\x00\x02image\xff\xd9"
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
-            f.write(b"x" * 100)
+            f.write(jpeg)
         self.addCleanup(os.unlink, f.name)
         b = make_bot()
         bot.on_new_message(b, 1, event("Title\nbody", file=f.name))
         bot.on_new_message(b, 1, event("/publish"))
         files = self.commit_mock.call_args[0][0]
         self.assertEqual(len(files), 2)
-        self.assertEqual(base64.b64decode(files[1]["content"]), b"x" * 100)
+        self.assertEqual(base64.b64decode(files[1]["content"]), jpeg)
 
     def test_publish_runs_off_the_event_thread(self):
         # without the inline patch the job goes to the pool

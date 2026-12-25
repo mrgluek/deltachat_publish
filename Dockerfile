@@ -13,7 +13,7 @@ RUN useradd --uid 10001 --user-group --create-home --home-dir /home/bot --shell 
     && chown -R bot:bot /app/data /home/bot
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
 # Code stays owned by root: the bot cannot change it. .env and data/ are not copied (.dockerignore).
 COPY . .

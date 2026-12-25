@@ -13,13 +13,14 @@ from typing import Optional
 from deltachat2 import events, MsgData
 from deltabot_cli import BotCli
 
+import attachments
 import database
 import dc_fingerprint
 import transports_view
 from forgejo_client import ForgejoClient, ForgejoError
 from post_builder import parse_message_text, build_post_files_payload, slugify
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("deltachat_publish")
@@ -80,12 +81,18 @@ DENIAL_INTERVAL = 86400.0   # at most one "Access Denied" reply per contact per 
 PUBLIC_REPLY_INTERVAL = 5.0  # at most one /help or /donate reply per contact per 5 s
 DRAFT_TTL = 600.0           # seconds a draft waits for /publish
 MAX_DRAFTS = 20
+# All replies to people who are not the admin share one allowance: a burst of STRANGER_REPLY_LIMIT,
+# refilled evenly over STRANGER_REPLY_WINDOW seconds. The admin is never held back by it.
+STRANGER_REPLY_LIMIT = 20
+STRANGER_REPLY_WINDOW = 3600.0
+PUBLIC_COMMANDS = ("/help", "/start", "/donate")
 
 _state_lock = threading.Lock()
 _reply_times: "OrderedDict[tuple, float]" = OrderedDict()
-_auth_cache: "OrderedDict[int, tuple]" = OrderedDict()
+_auth_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 _chat_private: "OrderedDict[tuple, bool]" = OrderedDict()
-_drafts: "OrderedDict[int, dict]" = OrderedDict()
+_drafts: "OrderedDict[tuple, dict]" = OrderedDict()
+_stranger_bucket = {"tokens": float(STRANGER_REPLY_LIMIT), "updated": 0.0}
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="publish")
 
 
@@ -95,6 +102,7 @@ def _reset_state() -> None:
         _auth_cache.clear()
         _chat_private.clear()
         _drafts.clear()
+        _stranger_bucket.update(tokens=float(STRANGER_REPLY_LIMIT), updated=0.0)
     database.clear_cache()
 
 
@@ -106,15 +114,26 @@ def _remember(store: OrderedDict, key, value, limit: int = STATE_MAX_ENTRIES) ->
         store.popitem(last=False)
 
 
-def _allow_reply(kind: str, contact_id, interval: float) -> bool:
+def _allow_reply(kind: str, accid: int, contact_id, interval: float) -> bool:
     now = time.monotonic()
-    key = (kind, contact_id)
+    key = (kind, accid, contact_id)
     with _state_lock:
         last = _reply_times.get(key)
         if last is not None and now - last < interval:
             return False
         _remember(_reply_times, key, now)
         return True
+
+
+def _take_stranger_reply() -> bool:
+    """Takes one reply from the shared allowance for non-admins; False when it is used up."""
+    now = time.monotonic()
+    with _state_lock:
+        refill = (now - _stranger_bucket["updated"]) * STRANGER_REPLY_LIMIT / STRANGER_REPLY_WINDOW
+        tokens = min(float(STRANGER_REPLY_LIMIT), _stranger_bucket["tokens"] + max(refill, 0.0))
+        allowed = tokens >= 1.0
+        _stranger_bucket.update(tokens=tokens - 1.0 if allowed else tokens, updated=now)
+        return allowed
 
 
 def _run_async(fn) -> None:
@@ -127,8 +146,9 @@ def _run_async(fn) -> None:
     _pool.submit(_job)
 
 
-def _chat_is_private(bot, accid: int, chat_id: int) -> bool:
-    """_is_private_chat, remembered per chat: a chat never changes between 1:1 and group."""
+def _chat_is_private(bot, accid: int, chat_id: int) -> Optional[bool]:
+    """_is_private_chat, remembered per chat: a chat never changes between 1:1 and group.
+    None when the core cannot say right now (not remembered)."""
     key = (accid, chat_id)
     with _state_lock:
         if key in _chat_private:
@@ -136,7 +156,7 @@ def _chat_is_private(bot, accid: int, chat_id: int) -> bool:
     try:
         result = bool(_is_private_chat(bot, accid, chat_id))
     except Exception:
-        return False
+        return None
     with _state_lock:
         _remember(_chat_private, key, result)
     return result
@@ -146,8 +166,9 @@ def _is_admin(bot, accid: int, contact_id: int, contact_addr: str = "") -> bool:
     """Key-based admin check, reused for AUTH_CACHE_TTL per contact. Costs no RPC when no admin
     fingerprint is configured, and one RPC per contact per TTL otherwise."""
     now = time.monotonic()
+    key = (accid, contact_id)
     with _state_lock:
-        cached = _auth_cache.get(contact_id)
+        cached = _auth_cache.get(key)
         if cached and now < cached[0]:
             return cached[1]
     if not database.get_admin_fingerprint():
@@ -158,10 +179,10 @@ def _is_admin(bot, accid: int, contact_id: int, contact_addr: str = "") -> bool:
         if not fp:
             # no key, or the lookup failed: ask again soon instead of locking the admin out for a minute
             with _state_lock:
-                _remember(_auth_cache, contact_id, (now + 5.0, verdict))
+                _remember(_auth_cache, key, (now + 5.0, verdict))
             return verdict
     with _state_lock:
-        _remember(_auth_cache, contact_id, (now + AUTH_CACHE_TTL, verdict))
+        _remember(_auth_cache, key, (now + AUTH_CACHE_TTL, verdict))
     return verdict
 
 
@@ -181,11 +202,11 @@ def _send(bot, accid: int, chat_id: int, text: str):
 
 def _deny(bot, accid: int, chat_id: int, msg, contact_id, sender_email: str) -> None:
     _discard(bot, accid, msg)
-    if _allow_reply("deny", contact_id, DENIAL_INTERVAL):
+    if _allow_reply("deny", accid, contact_id, DENIAL_INTERVAL) and _take_stranger_reply():
         logger.warning(f"Unauthorized message from {sender_email}; answered once, now silent for a day")
         _send(bot, accid, chat_id, "⛔ Access Denied: You are not authorized to use this bot.")
     else:
-        logger.debug("Unauthorized message ignored (already answered)")
+        logger.debug("Unauthorized message ignored (already answered, or the reply allowance is used up)")
 
 
 def get_help_message() -> str:
@@ -196,7 +217,7 @@ def get_help_message() -> str:
         f"Send a message in the private chat with the bot where:\n"
         f"• Line 1 = Post Title\n"
         f"• Line 2+ = Post Body (Markdown)\n"
-        f"• Attachments = Photos/files embedded automatically\n"
+        f"• Attachments = Photos, audio, video or PDF, embedded automatically\n"
         f"The bot shows a draft; send /publish to publish it or /cancel to drop it.\n\n"
         f"⚙️ Available Commands:\n"
         f"• /help - Show this documentation\n"
@@ -282,15 +303,17 @@ def _publish(bot, accid: int, chat_id: int, text: str, file_path: Optional[str])
     try:
         title, body, description = parse_message_text(text)
 
-        attachments = []
+        files = []
         if file_path:
             if not os.path.isfile(file_path):
                 raise ValueError("the attached file is no longer available")
             if os.path.getsize(file_path) > _max_attachment_bytes():
                 raise ValueError("attachment is too large")
+            ext = attachments.check_file(file_path)
             with open(file_path, "rb") as f:
                 data = f.read()
-            attachments.append({"filename": os.path.basename(file_path), "bytes": data})
+            filename, data = attachments.prepare(data, ext)
+            files.append({"filename": filename, "bytes": data})
 
         _send(bot, accid, chat_id, f"⏳ Packaging and committing post: **{title}**...")
 
@@ -298,9 +321,9 @@ def _publish(bot, accid: int, chat_id: int, text: str, file_path: Optional[str])
             title=title,
             body=body,
             description=description,
-            attachments=attachments
+            attachments=files
         )
-        del attachments
+        del files
 
         commit_msg = f"Publish post: {title}"
         result = forgejo_client.commit_files(files_payload, commit_msg)
@@ -338,7 +361,7 @@ def _publish(bot, accid: int, chat_id: int, text: str, file_path: Optional[str])
 def _handle_post(bot, accid, chat_id, msg, text) -> None:
     """A plain message from the admin in the private chat: a draft, published after /publish."""
     with _state_lock:
-        _drafts.pop(chat_id, None)  # a refused message must not leave an older draft to be published
+        _drafts.pop((accid, chat_id), None)  # a refused message must not leave an older draft to be published
     file_path = msg.file if isinstance(getattr(msg, "file", None), str) and msg.file else None
     if file_path:
         try:
@@ -348,6 +371,11 @@ def _handle_post(bot, accid, chat_id, msg, text) -> None:
         if size > _max_attachment_bytes():
             _send(bot, accid, chat_id,
                   f"❌ Attachment is too large ({size // (1024 * 1024)} MB, limit {_max_attachment_bytes() // (1024 * 1024)} MB). Nothing was published.")
+            return
+        try:
+            attachments.check_file(file_path)
+        except attachments.AttachmentError as e:
+            _send(bot, accid, chat_id, f"❌ {e}. Nothing was published.")
             return
 
     title, body, _ = parse_message_text(text)
@@ -360,7 +388,7 @@ def _handle_post(bot, accid, chat_id, msg, text) -> None:
         return
 
     with _state_lock:
-        _remember(_drafts, chat_id, {"text": text, "file": file_path, "expires": time.monotonic() + DRAFT_TTL}, MAX_DRAFTS)
+        _remember(_drafts, (accid, chat_id), {"text": text, "file": file_path, "expires": time.monotonic() + DRAFT_TTL}, MAX_DRAFTS)
     attach = " + 1 attachment" if file_path else ""
     _send(bot, accid, chat_id,
           f"📝 Draft: **{title}** → `{slugify(title)}`{attach}\n"
@@ -374,7 +402,7 @@ def _handle_admin_command(bot, accid, chat_id, msg, text, cmd) -> None:
 
     elif cmd == "/publish":
         with _state_lock:
-            draft = _drafts.pop(chat_id, None)
+            draft = _drafts.pop((accid, chat_id), None)
         if not draft or time.monotonic() > draft["expires"]:
             _send(bot, accid, chat_id, "Nothing to publish. Send the post text first.")
             return
@@ -382,7 +410,7 @@ def _handle_admin_command(bot, accid, chat_id, msg, text, cmd) -> None:
 
     elif cmd == "/cancel":
         with _state_lock:
-            had = _drafts.pop(chat_id, None) is not None
+            had = _drafts.pop((accid, chat_id), None) is not None
         _send(bot, accid, chat_id, "🗑 Draft dropped." if had else "No draft to drop.")
 
     elif cmd == "/list":
@@ -500,11 +528,13 @@ def _handle_admin_command(bot, accid, chat_id, msg, text, cmd) -> None:
         _send(bot, accid, chat_id, f"❓ Unknown command {cmd[:40]}. See /help. Nothing was published.")
 
 
-@dc_cli.on(events.NewMessage(is_info=False))
+# None = no filter. The library's default is_bot=False would never hand us messages from bot
+# accounts, and they have to be deleted like any other message we do not act on.
+@dc_cli.on(events.NewMessage(is_bot=None, is_info=None))
 def on_new_message(bot, accid: int, event):
     msg = event.msg
-    if getattr(msg, "is_info", False) is True:
-        return
+    # from a bot account, or a system message: never answered, never published
+    automated = getattr(msg, "is_info", False) is True or getattr(msg, "is_bot", False) is True
     contact_id = msg.from_id
     if not contact_id:
         return
@@ -520,15 +550,32 @@ def on_new_message(bot, accid: int, event):
 
     # The bot works in 1:1 chats only. In a group it stays silent (nobody can use it to reach the
     # relay's send quota or the blog) and drops the message.
-    if not _chat_is_private(bot, accid, chat_id):
+    private = _chat_is_private(bot, accid, chat_id)
+    if private is None:
+        # The core cannot say right now: do nothing, and keep the message (it may be the admin's
+        # post). An older draft must not stay behind for /publish to pick up instead.
+        if not automated:
+            with _state_lock:
+                _drafts.pop((accid, chat_id), None)
+        logger.warning("Chat type unknown: message left unhandled, send it again")
+        return
+    if not private:
         _discard(bot, accid, msg)
+        return
+
+    if automated:
+        if not _is_admin(bot, accid, contact_id, sender_email):
+            _discard(bot, accid, msg)
         return
 
     cmd = text.split()[0].lower() if text.startswith("/") else None
 
-    # Open to everyone, and cheap: no key lookup
-    if cmd in ("/help", "/start", "/donate"):
-        if _allow_reply("public", contact_id, PUBLIC_REPLY_INTERVAL):
+    # Open to everyone, and cheap: the key is looked up only once the shared reply allowance is used
+    # up, so that the admin still gets an answer then
+    if cmd in PUBLIC_COMMANDS:
+        _discard(bot, accid, msg)
+        if _allow_reply("public", accid, contact_id, PUBLIC_REPLY_INTERVAL) and (
+                _take_stranger_reply() or _is_admin(bot, accid, contact_id, sender_email)):
             if cmd == "/donate":
                 _send(bot, accid, chat_id,
                       "☕ Support Delta Chat Publish Bot development!\n\n"
@@ -636,11 +683,13 @@ def on_init(bot, args):
         delete_after = int(os.environ.get("DELETE_DEVICE_AFTER", "86400"))
     except ValueError:
         delete_after = 86400
-    try:
-        bot.rpc.set_config(accid, "delete_device_after", str(max(delete_after, 0)))
-        bot.rpc.set_config(accid, "download_limit", str(_max_attachment_bytes() * 4 // 3 + 1024 * 1024))
-    except Exception as e:
-        bot.logger.error(f"Could not set the storage limits: {e}")
+    # Every account in the profile is served, so every one gets the limits (once, at start)
+    for limited in accounts or [accid]:
+        try:
+            bot.rpc.set_config(limited, "delete_device_after", str(max(delete_after, 0)))
+            bot.rpc.set_config(limited, "download_limit", str(_max_attachment_bytes() * 4 // 3 + 1024 * 1024))
+        except Exception as e:
+            bot.logger.error(f"Could not set the storage limits of account {limited}: {e}")
 
     avatar_env = os.environ.get("AVATAR_PATH")
     avatar_paths = []
